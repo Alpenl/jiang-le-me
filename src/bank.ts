@@ -16,10 +16,10 @@ async function pull<T>(urls: string[], first: number, use: (url: string) => Prom
     }
   throw last
 }
-async function piece(url: string, start: number) {
+async function piece(url: string, start: number, signal: AbortSignal) {
   const r = await fetch(url, {
     headers: { range: `bytes=${start}-${start + segment - 1}` },
-    signal: AbortSignal.timeout(90_000),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(90_000)]),
   })
   if (!r.ok) throw Error(`HTTP ${r.status}`)
   const body = new Uint8Array(await r.arrayBuffer())
@@ -31,11 +31,11 @@ async function piece(url: string, start: number) {
   if (body.length !== Math.min(segment, size - start)) throw Error('Incomplete range')
   return { size, bytes: body }
 }
-async function chunk(urls: string[], name: string) {
+async function chunk(urls: string[], name: string, signal: AbortSignal) {
   const files = urls.map((u) => `${u}chunks/${name}`)
-  const { size, bytes } = await pull(files, 0, (u) => piece(u, 0))
+  const { size, bytes } = await pull(files, 0, (u) => piece(u, 0, signal))
   const rest = Array.from({ length: Math.max(0, Math.ceil(size / segment) - 1) }, (_, i) =>
-    pull(files, i + 1, (u) => piece(u, (i + 1) * segment)).then((p) => p.bytes),
+    pull(files, i + 1, (u) => piece(u, (i + 1) * segment, signal)).then((p) => p.bytes),
   )
   return Buffer.concat([bytes, ...(await Promise.all(rest))])
 }
@@ -45,14 +45,14 @@ async function chunk(urls: string[], name: string) {
  * for each 4 MB file over one connection, which slow links to these hosts cannot meet, so this one fetches
  * small ranges at the same time. The SDK still checks the schema when it loads the file.
  */
-export async function fetchBank(path: string, urls = sources) {
+export async function fetchBank(path: string, urls = sources, signal = new AbortController().signal) {
   const raw = await pull(urls, 0, async (u) => {
-    const r = await fetch(u + 'bundle.json', { signal: AbortSignal.timeout(15_000) })
+    const r = await fetch(u + 'bundle.json', { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) })
     if (!r.ok) throw Error(`HTTP ${r.status}`)
     return Buffer.from(await r.arrayBuffer())
   })
   const file = (JSON.parse(raw.toString()) as Bundle).files[detector]!
-  const parts = await Promise.all(file.parts.map((p) => chunk(urls, p)))
+  const parts = await Promise.all(file.parts.map((p) => chunk(urls, p, signal)))
   const data = Buffer.from(await Bun.zstdDecompress(Buffer.concat(parts)))
   if (new Bun.CryptoHasher('sha256').update(data).digest('hex') !== file.sha256)
     throw Error('Checksum mismatch')

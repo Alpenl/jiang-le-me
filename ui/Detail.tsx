@@ -137,7 +137,7 @@ function basisOf(r: Report) {
     ['网关返回', answered || '没有提供模型名'],
     [
       '实际账号',
-      routes.length && routes.every((x) => x === 'confirmed') ? '与指定账号一致' : '网关没有回显账号，未确认',
+      routes.length && routes.every((x) => x === 'confirmed') ? '与指定账号一致' : '部分请求无法唯一匹配，账号未确认',
     ],
     ['参考库', r.bank?.slice(0, 10) || '未知'],
   ]
@@ -220,7 +220,9 @@ function Quiz({ r, peers }: { r: Report; peers: Report[] }) {
 function line(t: Task) {
   const time = `首段 ${seconds(t.firstText)}，共 ${seconds(t.elapsed)}`
   const route =
-    t.route === 'confirmed' ? '，路由与指定账号一致' : t.route === 'mismatch' ? '，应答的不是这个账号' : ''
+    t.route === 'confirmed'
+      ? t.routeSource === 'usage' ? '，用量记录已确认账号' : '，网关已确认账号'
+      : t.route === 'mismatch' ? '，应答的不是这个账号' : '，账号未确认'
   return t.error || time + route + (t.tokens != null ? `，${t.tokens} tokens` : '')
 }
 async function copy(text: string) {

@@ -1,3 +1,5 @@
+import { summaryOf } from '../src/schema'
+import { usageRoute, verifyUsage } from '../src/usage'
 import { Database } from 'bun:sqlite'
 import { mkdtempSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -696,4 +698,158 @@ test('unavailable, empty and malformed selections never expand to the full direc
   expect(engine.snapshot().history).toHaveLength(0)
   expect(engine.snapshot().issue).toContain('不可用')
   engine.close()
+})
+
+
+test('stop during directory lookup prevents dispatch and permits another start', async () => {
+  let sent = 0
+  const e = new Engine(':memory:', async () => list, async (_, t) => { sent++; t.text = correct(t) })
+  const start = e.start(input)
+  e.cancel()
+  await start
+  await wait(e)
+  expect(sent).toBe(0)
+  expect(e.snapshot().history).toHaveLength(0)
+  await e.start(input)
+  await wait(e)
+  expect(sent).toBe(2)
+  e.close()
+})
+
+test('edits while resolving the directory cannot send or reschedule a stale check', async () => {
+  for (const edit of [defaults, schedule({ hours: 24 }), schedule({ accounts: [list[1].id] })]) {
+    const { engine } = rig(() => '1')
+    engine.configure(schedule({ hours: 6, accounts: [list[0].id] }), 0)
+    const scheduled = engine.tick(6 * hour)
+    engine.configure(edit, 6 * hour)
+    const next = engine.snapshot().next
+    await scheduled
+    await wait(engine)
+    expect(engine.snapshot().history).toHaveLength(0)
+    expect(engine.snapshot().next).toBe(next)
+    engine.close()
+  }
+})
+
+test('an economy retry only sends the failed sample even if its new ranking differs', async () => {
+  let calls = 0
+  const { engine } = rig(() => {
+    if (++calls === 1) throw Error('failed')
+    return '9'
+  })
+  await engine.start(lite)
+  await wait(engine)
+  const [before] = engine.snapshot().history!
+  expect(before.tasks.map((t) => t.status)).toEqual(['error', 'done'])
+  await engine.retry(before.id)
+  await wait(engine)
+  const [after] = engine.snapshot().history!
+  expect(calls).toBe(2)
+  expect(after.attempts).toBe(3)
+  expect(after.tasks[1]).toEqual(before.tasks[1])
+  expect(verdict(after).kind).toBe('unsure')
+  engine.close()
+})
+
+test('summary distinguishes failures, inconclusive, untested, quiz only and mixed results', () => {
+  const row = (kind: string) => ({ kind, label: 'x', why: '' }) as ReturnType<typeof verdict>
+  expect(summaryOf([row('fail')]).kind).toBe('fail')
+  expect(summaryOf([row('unsure'), row('ok')]).kind).toBe('unsure')
+  expect(summaryOf([row('ok'), undefined]).kind).not.toBe('ok')
+  expect(summaryOf([{ ...row('ok'), why: '没有比对指纹' }]).label).toContain('答题')
+  expect(summaryOf([row('drop'), row('fail')]).kind).toBe('drop')
+  expect(summaryOf([undefined]).label).toBe('')
+})
+test('two explicit years must match, with the bank MMDD shorthand still supported', () => {
+  expect(sameModel('demo/a-2025-12-14','a-20261214')).toBeFalse()
+  expect(sameModel('demo/a-2026-12-14','a-20261214')).toBeTrue()
+  expect(sameModel('demo/a-2026-12-14','a-1214')).toBeTrue()
+  expect(sameModel('demo/a-2026-12-14','a-1215')).toBeFalse()
+  expect(sameModel('demo/a-2026-02-30','a')).toBeFalse()
+})
+
+
+test('exact, unique usage records identify a pin and ambiguous replies remain unknown', async () => {
+  const evidence = { route: '123', response: 'resp1', pin: list[0].pin, directory: list }
+  const ok = { route_id: 123, response_id: 'resp1', provider: 'demo', providerAccount: 'one@example.com', status: 200 }
+  const data = { rows: [ok], total: 1 }
+  expect(usageRoute(data, evidence)).toBe('confirmed')
+  expect(usageRoute(data, { ...evidence, pin: list[1].pin })).toBe('mismatch')
+  expect(usageRoute(data, { ...evidence, response: 'different' })).toBe('unknown')
+  expect(usageRoute(data, { ...evidence, route: '321' })).toBe('unknown')
+  expect(usageRoute(data, { ...evidence, directory: [list[0], list[0]] })).toBe('unknown')
+  expect(usageRoute({ rows: [ok, ok], total: 2 }, evidence)).toBe('unknown')
+  expect(usageRoute({ ...data, total: 9 }, evidence)).toBe('unknown')
+  expect(usageRoute({ rows: [{ ...ok, status: 500 }], total: 1 }, evidence)).toBe('unknown')
+  let reads = 0
+  const send = (async () => Response.json(++reads === 1 ? { rows: [], total: 0 } : data)) as unknown as typeof fetch
+  expect(await verifyUsage(evidence, new AbortController().signal, send)).toBe('confirmed')
+  expect(reads).toBe(2)
+  expect(await verifyUsage({ ...evidence, route: '0&x' }, new AbortController().signal, send)).toBe('unknown')
+  expect(reads).toBe(2)
+  expect(JSON.stringify(publicAccount(list[0]))).not.toContain('usageNames')
+})
+
+test('a pinned sample checks its route after streaming without replaying the POST', async () => {
+  for (const result of ['confirmed', 'mismatch', 'unknown'] as const) {
+    const calls: string[] = []
+    const send = (async (url: string, init: RequestInit) => {
+      calls.push(init.method || 'GET')
+      if (url.includes('/usage/')) {
+        if (result === 'unknown') return new Response('', { status: 404 })
+        return Response.json({ total: 1, rows: [{
+          route_id: 456, status: 200, provider: 'demo', response_id: 'r',
+          providerAccount: result === 'confirmed' ? 'one@example.com' : 'two@example.com',
+        }] })
+      }
+      return new Response('data: {"type":"response.completed","response":{"id":"r","model":"demo/m"}}\n\n', {
+        headers: { 'content-type': 'text/event-stream', 'x-magpie-route': '456' },
+      })
+    }) as unknown as typeof fetch
+    const t: Task = { ...task(), kind: 'ability' }
+    const run = sample(report, t, list[0].pin, new AbortController().signal, { send, directory: list })
+    if (result === 'mismatch') await expect(run).rejects.toThrow('账号不匹配')
+    else await run
+    expect(t.route).toBe(result)
+    expect(calls).toEqual(['POST', 'GET'])
+    expect(JSON.stringify(t)).not.toContain('one@example.com')
+  }
+})
+
+test('turning off an active schedule stops its queued work but a manual batch remains independent', async () => {
+  let sent = 0
+  const e = new Engine(':memory:', async () => list, async (_, t, __, signal) => {
+    sent++
+    if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+    signal.throwIfAborted()
+  })
+  ;(e as unknown as { detector: unknown }).detector = bank()
+  e.configure(schedule({ hours: 6, mode: 'both', accounts: [list[0].id] }), 0)
+  await e.tick(6 * hour)
+  expect(sent).toBe(3)
+  e.configure(defaults)
+  await wait(e)
+  expect(sent).toBe(3)
+  expect(e.snapshot().next).toBeUndefined()
+  expect(e.snapshot().active[0].tasks.every((t) => t.status === 'cancelled')).toBeTrue()
+  await e.start(input)
+  e.configure(schedule({ hours: 6 }))
+  e.configure(defaults)
+  expect(e.busy).toBeTrue()
+  e.cancel()
+  await wait(e)
+  e.close()
+})
+
+test('a cancelled bank transfer does not start another network request', async () => {
+  const signal = AbortSignal.abort()
+  let calls = 0
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => {
+    calls++
+    return new Response('', { status: 503 })
+  } })
+  try {
+    await expect(fetchBank('unused', [String(server.url)], signal)).rejects.toThrow()
+    expect(calls).toBe(0)
+  } finally { server.stop(true) }
 })

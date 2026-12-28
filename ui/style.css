@@ -590,6 +590,10 @@ input[role='switch']:checked::before {
   margin-left: auto;
   font-weight: 500;
 }
+.title small.unsure,
+.title small.fail {
+  color: var(--amber);
+}
 .title small.ok {
   color: var(--green);
 }

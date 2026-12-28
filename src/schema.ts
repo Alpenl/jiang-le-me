@@ -42,6 +42,7 @@ export type Task = {
   firstText?: number
   model?: string
   route?: 'confirmed' | 'mismatch' | 'unknown'
+  routeSource?: 'header' | 'usage'
   tokens?: number
   grades?: Grade[]
 }
@@ -110,16 +111,19 @@ export const defaults: Settings = {
 /** `claude-opus-4-6-20260205` is `claude-opus-4.6` released on `0205`. The reference bank writes `-0205`. */
 function release(id: string) {
   const name = id.split('/').pop()!.trim().toLowerCase()
-  const day = name.match(/-(?:20\d\d-?)?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])$/)
+  let day = name.match(/-(?:(20\d\d)-?)?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])$/)
+  if (day && new Date(Date.UTC(Number(day[1] || 2000), Number(day[2]) - 1, Number(day[3]))).getUTCDate() !== Number(day[3]))
+    day = null
   return {
     base: (day ? name.slice(0, day.index) : name).replace(/(\d)-(?=\d)/g, '$1.'),
-    day: day ? day[1] + day[2] : '',
+    year: day?.[1],
+    day: day ? day[2] + day[3] : '',
   }
 }
 /** A name without a date stands for any release of that model. Two different dates are two releases. */
 export function sameModel(a: string, b: string) {
   const [x, y] = [release(a), release(b)]
-  return x.base === y.base && (!x.day || !y.day || x.day === y.day)
+  return x.base === y.base && (!x.day || !y.day || (x.day === y.day && (!x.year || !y.year || x.year === y.year)))
 }
 // Magpie permits explicitly pinned requests even when normal routing is off.
 export const usable = (a: Account) => a.models.length > 0
@@ -203,4 +207,18 @@ export function verdict(r: Report): Verdict {
   if (!matched || missed)
     return { kind: 'unsure', label: '拿不准', why: [doubt, missed].filter(Boolean).join('，') }
   return { kind: 'ok', label: '没降', why: '' }
+}
+
+/** Only a complete group of positive results gets a green summary. */
+export function summaryOf(rows: (Verdict | undefined)[]): Pick<Verdict, 'kind' | 'label'> {
+  const count = (kind: Verdict['kind']) => rows.filter((r) => r?.kind === kind).length
+  const done = rows.filter(Boolean).length
+  if (!done) return { kind: 'unsure', label: '' }
+  const drops = count('drop'), errors = count('fail'), uncertain = count('unsure')
+  if (drops) return { kind: 'drop', label: drops + ' 项疑似降了' }
+  if (errors) return { kind: 'fail', label: errors + ' 项没测成' }
+  if (uncertain) return { kind: 'unsure', label: uncertain + ' 项拿不准' }
+  if (done < rows.length) return { kind: 'unsure', label: '已测 ' + done + ' / ' + rows.length + ' 项' }
+  const quiz = rows.filter((r) => r?.why === '没有比对指纹').length
+  return { kind: 'ok', label: quiz === done ? '答题正常' : quiz ? '已测项目正常' : '没有发现降级' }
 }

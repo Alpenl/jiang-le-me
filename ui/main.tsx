@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Check, ChevronRight, Clock } from 'lucide-react'
 import type { Account, Auto, Choice, Mode, Model, Report, Settings, Snapshot, Target } from '../src/schema'
-import { calls, complete, defaults, groupModels, modelsOf, MOST, PARALLEL, schedulePlan, usable, verdict } from '../src/schema'
+import { calls, complete, defaults, groupModels, modelsOf, MOST, PARALLEL, schedulePlan, summaryOf, usable, verdict } from '../src/schema'
 import { Glyph, going, Mark, Menu, ModelMenu, ModelPicks, modes, Segments, short, span, Trend, when } from './parts'
 import { Detail } from './Detail'
 import './theme'
@@ -250,7 +250,8 @@ function App() {
   const [chosen, setChosen] = useState<string[]>([]),
     [open, setOpen] = useState(''),
     [query, setQuery] = useState('')
-  const req = useRef(0),
+  const stopped = useRef(0),
+    req = useRef(0),
     rev = useRef(''),
     read = useRef(0)
 
@@ -307,23 +308,27 @@ function App() {
   }, [state.busy])
 
   async function post(path: string, body: object = {}) {
+    if (path === 'cancel') stopped.current++
+    const generation = stopped.current
     setPending(path)
     setError('')
     req.current++
     try {
       const next = await api(path, body)
+      if (generation !== stopped.current) return false
       req.current++
       accept(next)
       return true
     } catch (e) {
-      setError((e as Error).message)
+      if (generation === stopped.current) setError((e as Error).message)
       return false
     } finally {
-      setPending('')
+      if (generation === stopped.current) setPending('')
     }
   }
 
   const { busy, settings } = state
+  const preparing = ['start', 'retry', 'bank', 'bank/update'].includes(pending)
   const lock = busy || !!pending
   const { auto, choice } = settings
   const saveSettings = (next: Partial<Settings>) => post('settings', { ...settings, ...next })
@@ -344,18 +349,17 @@ function App() {
     saved.filter((r) => r.account === x.account.id && r.model.id === x.model?.id).slice(-8)
 
   // Without a choice the pane follows a running check, then the result most worth a look.
-  const kinds = new Map(
+  const outcomes = new Map(
     all.map((x) => {
       const r = runsOf(x).at(-1)
-      return [x.key, r && verdict(r).kind]
+      return [x.key, r && verdict(r)]
     }),
   )
   const running = state.active.filter((r) => going(r) && r.attempts > 0)
   const worst = (['drop', 'unsure', 'fail', 'ok'] as const)
-    .map((kind) => all.find((x) => kinds.get(x.key) === kind))
+    .map((kind) => all.find((x) => outcomes.get(x.key)?.kind === kind))
     .find(Boolean)
-  const drops = all.filter((x) => kinds.get(x.key) === 'drop').length
-  const tested = all.filter((x) => kinds.get(x.key)).length
+  const summary = summaryOf([...outcomes.values()])
   const done = state.active.filter((r) => r.ended).length
   const steps = state.active.flatMap((r) => (r.ended ? [1] : [complete(r) / r.tasks.length]))
   const overall = steps.length ? steps.reduce((a, b) => a + b, 0) / steps.length : 0
@@ -458,7 +462,7 @@ function App() {
           save={(next) => saveSettings({ auto: { ...auto, ...next } })}
         />
       </header>
-      {busy ? (
+      {busy || preparing ? (
         <section className="bar-card busy" aria-label="检测进度">
           <div>
             <i className="spin" aria-hidden />
@@ -468,13 +472,13 @@ function App() {
                   ? `正在同时检测 ${running.length} 个账号`
                   : running.length
                     ? '正在检测 ' + nameOf(running[0].account)
-                    : '正在准备'}
+                    : pending.startsWith('bank') ? '正在下载参考库' : '正在准备'}
               </b>
               <small>
                 完成 {done} / {state.active.length}，可以离开这个页面，回来再看
               </small>
             </div>
-            <button onClick={() => post('cancel')}>停止检测</button>
+            <button disabled={pending === 'cancel'} onClick={() => post('cancel')}>停止检测</button>
           </div>
           <span className="bar">
             <i style={{ width: overall * 100 + '%' }} />
@@ -577,9 +581,7 @@ function App() {
               />
             )}
             <h2>{picked.length ? `已选 ${picked.length} 项` : `${testable.length} 个账号`}</h2>
-            {!busy && tested > 0 && (
-              <small className={drops ? 'drop' : 'ok'}>{drops ? `${drops} 个疑似降了` : '没有发现降级'}</small>
-            )}
+            {!busy && summary.label && <small className={summary.kind}>{summary.label}</small>}
           </div>
           {accounts.length > 8 && (
             <input

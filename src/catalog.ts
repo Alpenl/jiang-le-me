@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Account, Model } from './schema'
 export const gateway = 'http://127.0.0.1:3425/v1'
-export type Entry = Account & { pin: string; displayName: string }
+export type Entry = Account & { pin: string; displayName: string; usageNames: string[] }
 
 export function catalog(data: any[]): Entry[] {
   const entries = new Map<string, Entry>()
@@ -44,6 +44,10 @@ export function catalog(data: any[]): Entry[] {
       displayName,
       enabled: a.on === true,
       pin: a.pin,
+      // Keep the original label private, before duplicate display labels get numbers.
+      usageNames: [a.id, a.pin, a.kind === 'key' ? '' : label].filter(
+        (v): v is string => typeof v === 'string' && !!v,
+      ),
       models,
     })
   }
@@ -75,6 +79,6 @@ export async function accounts() {
   const json: any = await r.json()
   return catalog(json.data ?? json)
 }
-export function publicAccount({ pin, displayName, ...rest }: Entry): Account {
+export function publicAccount({ pin, displayName, usageNames, ...rest }: Entry): Account {
   return { ...rest, name: displayName }
 }

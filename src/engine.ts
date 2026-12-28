@@ -24,7 +24,7 @@ import { sample } from './stream'
 import { notify } from './notify'
 import { fetchBank } from './bank'
 
-type Job = { report: Report; entry: Entry; spare: Task[] }
+type Job = { report: Report; entry: Entry; directory: Entry[]; spare: Task[] }
 export type Start = { targets: Target[]; mode: Mode; timeout: number; effort: string; parallel: number }
 const SHOWN = 8,
   KEPT = 60,
@@ -175,13 +175,15 @@ export class Engine {
   private current: Report[] = []
   private issue?: string
   private autoIssue?: string
-  private preparing = false
+  private download?: AbortController
+  private automatic = false
+  private planRevision = 0
   private settings: Settings
   private next?: number
   private epoch = crypto.randomUUID()
   private saved = 0
   get busy() {
-    return this.preparing || !!this.controller
+    return !!this.download || !!this.controller
   }
   constructor(
     path: string,
@@ -211,18 +213,21 @@ export class Engine {
   /** Downloads into a separate file first, so a failed update keeps the bank in use. */
   async update() {
     if (this.busy) throw Error('检测进行中，请稍后再更新参考库')
-    this.preparing = true
+    const download = (this.download = new AbortController())
     const fresh = (this.cache ?? join(tmpdir(), crypto.randomUUID())) + '.new'
     try {
-      await fetchBank(fresh)
+      await fetchBank(fresh, undefined, download.signal)
+      download.signal.throwIfAborted()
       const detector = await loadDetector({ cache: fresh, source: [], ttl: Infinity })
+      download.signal.throwIfAborted()
       if (this.cache) await rename(fresh, this.cache)
       this.detector = detector
     } catch {
+      if (download.signal.aborted) throw Error('已停止下载')
       throw Error(this.detector ? '参考库更新失败，继续使用现有版本' : '参考库下载失败，请检查网络后重试')
     } finally {
       await rm(fresh, { force: true })
-      this.preparing = false
+      this.download = undefined
     }
   }
   private recent(account?: string, model?: string): Report[] {
@@ -240,6 +245,8 @@ export class Engine {
       const r: Report = JSON.parse(row.body)
       // Earlier releases took a dated name of the declared model for another model.
       if (r.rank?.status === 'different' && sameModel(r.rank.top, r.model.id)) r.rank.status = 'match'
+      if (r.rank && ['match', 'quick'].includes(r.rank.status) && !sameModel(r.rank.top, r.model.id))
+        r.rank.status = 'unknown'
       return r
     })
   }
@@ -262,8 +269,15 @@ export class Engine {
     if (!next.auto.on) this.next = undefined
     else if (!old.on || old.hours !== next.auto.hours || !this.next)
       this.next = now + next.auto.hours * 3_600_000
-    if (!next.auto.on || !old.on || JSON.stringify(old) !== JSON.stringify(next.auto))
+    // Notification preferences do not change dispatch. Fixed plans ignore manual model changes.
+    const scope = (s: Settings) => JSON.stringify([
+      s.auto.on, s.auto.hours, s.auto.mode, s.auto.targets ?? [s.auto.accounts, s.choice],
+    ])
+    if (scope(next) !== scope(this.settings)) {
+      this.planRevision++
+      if (this.automatic) this.cancel()
       this.autoIssue = undefined
+    }
     this.settings = next
     this.persist()
   }
@@ -274,10 +288,11 @@ export class Engine {
   }
   /** Runs the scheduled check when it is due. A time missed while Magpie was closed runs once on return. */
   async tick(now = Date.now()) {
+    const revision = this.planRevision
     const { auto, choice } = this.settings
     if (!auto.on || !this.next || now < this.next || this.busy) return
     try {
-      await this.begin(async (list) => {
+      await this.begin((list) => {
         const { targets } = schedulePlan(list, { auto, choice })
         if (!targets.length) throw Error('计划中的账号或模型均不可用，请检查检测范围')
         return this.jobs(
@@ -285,10 +300,12 @@ export class Engine {
           list,
           true,
         )
-      })
+      }, PARALLEL, true)
+      if (revision !== this.planRevision) return
       this.next = now + auto.hours * 3_600_000
       this.autoIssue = undefined
     } catch (e) {
+      if (revision !== this.planRevision) return
       this.next = now + RETRY
       this.autoIssue = '自动检测没有开始：' + (e instanceof Error ? e.message : '未知错误')
     }
@@ -312,8 +329,8 @@ export class Engine {
       if (report.bank && report.bank !== this.detector?.builtAt) throw Error('参考库已变化，请重新检测')
       report.tasks = report.tasks.map((t) => (lost(t) ? reset(t) : t))
       report.ended = undefined
-      const single = report.tasks.filter((t) => t.kind === 'fingerprint').length === 1
-      return [{ report, entry, spare: report.mode === 'lite' && single ? fingerprints(2) : [] }]
+      // Explicit retries have a fixed request budget, including economy mode.
+      return [{ report, entry, directory: list, spare: [] }]
     })
   }
   private jobs({ targets, mode, timeout, effort, parallel }: Start, list: Entry[], auto = false): Job[] {
@@ -340,6 +357,7 @@ export class Engine {
         throw Error('所选模型不支持该推理档位')
       return {
         entry,
+        directory: list,
         spare: structuredClone(spare),
         report: {
           id: crypto.randomUUID(),
@@ -359,23 +377,34 @@ export class Engine {
       }
     })
   }
-  private async begin(make: (list: Entry[]) => Job[] | Promise<Job[]>, parallel = PARALLEL) {
+  private async begin(make: (list: Entry[]) => Job[], parallel = PARALLEL, auto = false) {
     if (this.busy) throw Error('已有任务进行中')
-    this.preparing = true
+    const controller = (this.controller = new AbortController())
+    this.automatic = auto
+    this.current = []
+    let running = false
     try {
-      const jobs = await make(await this.directory())
+      const list = await this.directory()
+      if (controller.signal.aborted) return
+      const jobs = make(list)
       this.current = jobs.map((j) => j.report)
       this.issue = undefined
-      const controller = (this.controller = new AbortController())
+      running = true
       void this.execute(jobs, parallel, controller.signal)
         .catch(() => {
           this.issue = '本机历史保存失败，请检查存储权限'
         })
         .finally(() => {
           this.controller = undefined
+          this.automatic = false
         })
+    } catch (e) {
+      if (!controller.signal.aborted) throw e
     } finally {
-      this.preparing = false
+      if (!running) {
+        this.controller = undefined
+        this.automatic = false
+      }
     }
   }
   /** Accounts run side by side. Jobs of one account wait for each other, so it never gets more requests. */
@@ -390,7 +419,7 @@ export class Engine {
     const ends = await Promise.allSettled(Array.from({ length: parallel }, worker))
     const broken = ends.find((x) => x.status === 'rejected')
     if (broken) throw broken.reason
-    if (dropped.size && this.settings.auto.notify) {
+    if (this.automatic && !signal.aborted && dropped.size && this.settings.auto.notify) {
       const names = [...dropped].slice(0, 3).join('、') + (dropped.size > 3 ? ' 等' : '')
       try {
         await this.alert(dropped.size + ' 个账号疑似降了', names + '。打开「降了么」查看报告。')
@@ -400,16 +429,16 @@ export class Engine {
     }
   }
   /** Runs and saves one report. Tells whether a scheduled run found a new drop. */
-  private async check({ entry, report: r, spare }: Job, signal: AbortSignal) {
+  private async check({ entry, directory, report: r, spare }: Job, signal: AbortSignal) {
     if (!r.attempts) r.started = Date.now()
     const round = AbortSignal.any([signal, AbortSignal.timeout(Math.max(240, r.timeout + 90) * 1000)])
-    await this.drain(r, entry.pin, signal, round)
+    await this.drain(r, entry.pin, signal, round, directory)
     // Another sample cannot help when the bank does not hold the declared model.
     const first = r.tasks.find((t) => t.kind === 'fingerprint')
     if (spare.length && first?.status === 'done' && !round.aborted && !r.scoreError) {
       if (r.rank && r.rank.known !== false && r.rank.status !== 'quick') {
         r.tasks.splice(1, 0, ...spare)
-        await this.drain(r, entry.pin, signal, round)
+        await this.drain(r, entry.pin, signal, round, directory)
       }
     }
     r.ended = Date.now()
@@ -423,7 +452,7 @@ export class Engine {
     return last !== r && (!last || verdict(last).kind !== 'drop')
   }
   /** Sends every queued task of one report, at most three at once and never on another account. */
-  private async drain(r: Report, pin: string, signal: AbortSignal, round: AbortSignal) {
+  private async drain(r: Report, pin: string, signal: AbortSignal, round: AbortSignal, directory: Entry[]) {
     const pending = r.tasks.filter((t) => t.status === 'queued')
     const work = async (t: Task) => {
       const reason = (e?: unknown) =>
@@ -441,7 +470,8 @@ export class Engine {
       }
       try {
         r.attempts++
-        await this.request(r, t, pin, round)
+        await this.request(r, t, pin, round, { directory })
+        round.throwIfAborted()
         if (t.questions) t.grades = grade(t.questions, t.text)
         t.status = 'done'
       } catch (e) {
@@ -474,6 +504,7 @@ export class Engine {
     this.saved++
   }
   cancel() {
+    this.download?.abort()
     this.controller?.abort()
   }
   close() {

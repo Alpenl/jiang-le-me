@@ -1,5 +1,6 @@
 import { buildRequest, parseNumbers } from 'lmfpd-sdk'
-import { gateway } from './catalog'
+import { gateway, type Entry } from './catalog'
+import { verifyUsage } from './usage'
 import type { Task, Report } from './schema'
 
 const decoder = (s: string) => {
@@ -51,7 +52,7 @@ export function parsePayload(data: any) {
   }
 }
 
-type Options = { send?: typeof fetch; stallMs?: number; firstMs?: number }
+type Options = { directory?: Entry[]; send?: typeof fetch; stallMs?: number; firstMs?: number }
 export async function sample(
   report: Report,
   task: Task,
@@ -105,6 +106,7 @@ export async function sample(
       timeout: false,
     })
     task.route = routeStatus(pin, res.headers.get('x-magpie-account'))
+    if (task.route !== 'unknown') task.routeSource = 'header'
     if (!res.ok || task.route === 'mismatch' || !res.body) {
       await res.body?.cancel().catch(() => {})
       throw Error(
@@ -115,6 +117,7 @@ export async function sample(
             : '响应为空',
       )
     }
+    let responseId: string | undefined
     let size = 0,
       buffer = '',
       ended = false
@@ -124,7 +127,10 @@ export async function sample(
         ended = true
         return
       }
-      const part = parsePayload(JSON.parse(json))
+      const payload = JSON.parse(json)
+      const id = payload.response?.id ?? payload.message?.id ?? payload.id
+      if (typeof id === 'string' && !responseId) responseId = id
+      const part = parsePayload(payload)
       if (typeof part.model === 'string') task.model = part.model.slice(0, 120)
       if (Number.isFinite(part.tokens)) task.tokens = part.tokens
       ended = part.end
@@ -183,13 +189,23 @@ export async function sample(
       if (sse && !ended && task.count < task.expected) throw Error('流提前中断')
       task.text = nums.join(', ')
     }
+    const route = res.headers.get('x-magpie-route')
+    if (task.route === 'unknown' && route && opts.directory) {
+      clearTimeout(progress)
+      clearTimeout(hard)
+      task.elapsed = age()
+      cancel()
+      task.route = await verifyUsage({ route, response: responseId, pin, directory: opts.directory }, signal, opts.send)
+      if (task.route !== 'unknown') task.routeSource = 'usage'
+      if (task.route === 'mismatch') throw Error('应答账号不匹配，已排除')
+    }
   } catch (e) {
     if (stop.aborted) throw stop.reason
     if (e instanceof SyntaxError) throw Error('响应格式无效')
     if (e instanceof TypeError) throw Error('网关连接异常')
     throw e
   } finally {
-    task.elapsed = age()
+    task.elapsed ??= age()
     clearTimeout(hard)
     clearTimeout(progress)
     stop.removeEventListener('abort', cancel)
