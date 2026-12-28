@@ -80,7 +80,7 @@ function AutoMenu({
               name="测哪些"
               value={auto.accounts.length ? 'some' : 'all'}
               options={[
-                { id: 'all', name: '全部账号' },
+                { id: 'all', name: '已启用账号' },
                 { id: 'some', name: some ? `选中的 ${some} 个` : '选中的账号', disabled: !some },
               ]}
               onPick={(id) => save({ accounts: id === 'all' ? [] : picks.length ? picks : auto.accounts })}
@@ -109,7 +109,7 @@ function AutoMenu({
             />
           </label>
           <p className="note foot">
-            每天约 {span(calls(auto.mode), daily)} 次请求。Magpie 开着时才会运行。
+            每天约 {span(calls(auto.mode), daily)} 次请求。只测已启用账号，Magpie 开着时才会运行。
             {next && `下次 ${when(next)}。`}
           </p>
         </>
@@ -153,7 +153,7 @@ function Welcome({ count, ready, bank }: { count: number; ready: boolean; bank: 
     return (
       <article className="detail welcome">
         <h2>{ready ? '没有可检测的账号' : '正在读取账号'}</h2>
-        {ready && <p>在 Magpie 里启用一个账号，再回到这里。</p>}
+        {ready && <p>在 Magpie 里添加带有可测模型的账号，再回到这里。</p>}
       </article>
     )
   return (
@@ -279,7 +279,7 @@ function App() {
   const saveSettings = (next: Partial<Settings>) => post('settings', { ...settings, ...next })
   const saveChoice = (next: Partial<Choice>) => saveSettings({ choice: { ...choice, ...next } })
 
-  const live = accounts.filter(usable)
+  const testable = accounts.filter(usable)
   const rowsOf = (a: Account): Row[] =>
     usable(a)
       ? modelsOf(a, accounts, choice).map((m) => ({ key: keyOf(a.id, m.id), account: a, model: m }))
@@ -311,7 +311,10 @@ function App() {
   const overall = steps.length ? steps.reduce((a, b) => a + b, 0) / steps.length : 0
 
   const picked = all.filter((x) => chosen.includes(x.key))
-  const targets = picked.length ? picked : all
+  const enabled = all.filter((x) => x.account.enabled)
+  const targets = picked.length ? picked : enabled
+  const hasDisabled = all.length > enabled.length
+  const showPicks = all.length > 1 || hasDisabled
   const people = (list: Row[]) => [...new Set(list.map((x) => x.account.id))]
   const levelsOf = (list: Row[]) => {
     const sets = list.map((x) => x.model!.efforts)
@@ -323,7 +326,11 @@ function App() {
   async function start(list: Row[]) {
     if (needBank && !(await post('bank'))) return
     const ok = await post('start', {
-      targets: list.map((x) => ({ account: x.account.id, model: x.model!.id })),
+      targets: list.map((x) => ({
+        account: x.account.id,
+        model: x.model!.id,
+        allowDisabled: !x.account.enabled,
+      })),
       mode,
       timeout,
       effort: levelsOf(list).includes(effort) ? effort : '',
@@ -346,7 +353,7 @@ function App() {
       ready: mine.filter((x) => x.model).map((x) => x.key),
       picks: groupModels(provider, accounts, choice),
       models: [
-        ...new Set(live.filter((a) => a.provider === provider).flatMap((a) => a.models.map((m) => m.id))),
+        ...new Set(testable.filter((a) => a.provider === provider).flatMap((a) => a.models.map((m) => m.id))),
       ],
     }
   })
@@ -367,7 +374,7 @@ function App() {
     }
     setOpen(keyOf(account.id, id))
   }
-  const autoCount = all.filter(
+  const autoCount = enabled.filter(
     (x) => !auto.accounts.length || auto.accounts.includes(x.account.id),
   ).length
   const warning = error || state.issue || offline
@@ -402,7 +409,7 @@ function App() {
         <AutoMenu
           auto={auto}
           count={autoCount}
-          picks={people(picked)}
+          picks={people(picked.filter((x) => x.account.enabled))}
           next={state.next}
           save={(next) => saveSettings({ auto: { ...auto, ...next } })}
         />
@@ -470,11 +477,16 @@ function App() {
                   ? '下载参考库并检测'
                   : picked.length
                     ? `检测选中的 ${picked.length} 个`
-                    : '检测全部'}
+                    : hasDisabled ? '检测已启用' : '检测全部'}
             </button>
           </div>
           <div className="note">
             <span>{way.info}</span>
+            {hasDisabled && (
+              <span>{picked.some((x) => !x.account.enabled)
+                ? '包含未启用账号，仅本次检测会使用其额度。'
+                : '未启用账号需手动勾选或单独检测。'}</span>
+            )}
             <span>
               {targets.length > 0 &&
                 [
@@ -507,15 +519,15 @@ function App() {
       <div className="body">
         <nav className={'list' + (accounts.length > 8 ? ' long' : '')} aria-label="账号">
           <div className="title">
-            {all.length > 1 && (
+            {showPicks && (
               <Pick
-                name="选择全部"
+                name={hasDisabled ? '选择全部，含未启用账号' : '选择全部'}
                 on={picked.length === all.length}
                 some={picked.length > 0}
                 onPick={(on) => setChosen(on ? all.map((x) => x.key) : [])}
               />
             )}
-            <h2>{picked.length ? `已选 ${picked.length} 个` : `${live.length} 个账号`}</h2>
+            <h2>{picked.length ? `已选 ${picked.length} 个` : `${testable.length} 个账号`}</h2>
             {!busy && tested > 0 && (
               <small className={drops ? 'drop' : 'ok'}>{drops ? `${drops} 个疑似降了` : '没有发现降级'}</small>
             )}
@@ -532,7 +544,7 @@ function App() {
           {groups.map((g) => (
             <section key={g.provider} aria-label={g.name}>
               <div className="head">
-                {all.length > 1 && (
+                {showPicks && (
                   <Pick
                     name={'选择全部 ' + g.name}
                     on={g.ready.length > 0 && g.ready.every((k) => chosen.includes(k))}
@@ -566,16 +578,16 @@ function App() {
                   ? run
                     ? '检测中'
                     : '排队中'
-                  : (v?.label ?? (model ? '还没测' : a.enabled ? '没有可测的模型' : '未启用'))
+                  : (v?.label ?? (model ? '还没测' : '没有可测的模型'))
                 const why = wait
                   ? run && `完成 ${complete(now!)} / ${now!.tasks.length}`
                   : v?.why || (r && when(r.started))
                 // The heading already names the model when the whole group shares one.
                 const named = model && (g.picks.length > 1 || model.id !== g.picks[0])
-                const title = a.name + (named ? ' ' + short(model.id) : '')
+                const title = a.name + (a.enabled ? '' : '（未启用）') + (named ? ' ' + short(model.id) : '')
                 return (
                   <div key={x.key} className="row" aria-current={x === detail ? 'true' : undefined}>
-                    {all.length > 1 && (
+                    {showPicks && (
                       <Pick
                         name={'选择 ' + title}
                         on={chosen.includes(x.key)}
@@ -593,6 +605,7 @@ function App() {
                         <span>{a.name}</span>
                         {named && <span className="model">{short(model.id)}</span>}
                         <small>
+                          {!a.enabled && '未启用 · '}
                           <b className={wait ? (run ? 'live' : '') : v?.kind}>{label}</b>
                           {why && ' ' + why}
                         </small>
@@ -605,14 +618,15 @@ function App() {
             </section>
           ))}
           {ready && search && !groups.length && <p className="note none">没有匹配的账号。</p>}
-          {ready && !accounts.length && <p className="note none">在 Magpie 里启用一个账号，再回到这里。</p>}
+          {ready && !accounts.length && <p className="note none">在 Magpie 里添加带有可测模型的账号，再回到这里。</p>}
         </nav>
-        {!detail && <Welcome count={live.length} ready={ready} bank={!!state.bank} />}
+        {!detail && <Welcome count={testable.length} ready={ready} bank={!!state.bank} />}
         {detail && (
           <Detail
             key={detail.key}
             name={detail.account.name}
             usable={!!detail.model}
+            enabled={detail.account.enabled}
             model={detail.model?.id ?? ''}
             models={detail.account.models.map((m) => m.id)}
             runs={runsOf(detail)}

@@ -357,6 +357,7 @@ export function Detail({
   peers,
   lock,
   usable,
+  enabled,
   bank,
   onModel,
   onAgain,
@@ -371,6 +372,7 @@ export function Detail({
   peers: Report[]
   lock: boolean
   usable: boolean
+  enabled: boolean
   bank: string
   onModel: (id: string) => void
   onAgain: () => void
@@ -409,13 +411,14 @@ export function Detail({
         <div className="who">
           <h2>{name}</h2>
           <small>
+            {!enabled && '未启用 · '}
             {r
               ? [live ? short(r.model.id) : when(r.started), r.effort ? '推理 ' + r.effort : '默认推理', r.auto && '自动检测']
                   .filter(Boolean)
                   .join('，')
               : usable
                 ? '还没测'
-                : '未启用'}
+                : '没有可测的模型'}
           </small>
         </div>
         {v && <CopyButton key={r.id} label="复制摘要" text={() => summary(r)} />}
@@ -425,12 +428,15 @@ export function Detail({
           </button>
         )}
       </header>
+      {!enabled && usable && (
+        <p className="note">这次检测会使用该账号的额度，不会启用账号或改变日常路由。</p>
+      )}
       {live ? (
         <Progress r={live} last={runs.at(-1)} />
       ) : !v ? (
         <section className="blank">
-          <h3>{usable ? '这个账号还没测过' : '这个账号没有启用'}</h3>
-          <p>{usable ? '测一次之后，结论和历次变化会显示在这里。' : '在 Magpie 里启用后就可以检测。'}</p>
+          <h3>{usable ? '这个账号还没测过' : '没有可测的模型'}</h3>
+          <p>{usable ? '测一次之后，结论和历次变化会显示在这里。' : '请在 Magpie 中检查这个账号的模型列表。'}</p>
           {chooser}
           {usable && (
             <button disabled={lock} onClick={onAgain}>

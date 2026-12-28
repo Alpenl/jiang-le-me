@@ -9,7 +9,7 @@ import {
   MOST,
   PARALLEL,
   sameModel,
-  usable,
+  schedulable,
   verdict,
   type Mode,
   type Report,
@@ -260,7 +260,7 @@ export class Engine {
     try {
       await this.begin(async (list) => {
         const chosen = list.filter(
-          (a) => usable(a) && (!auto.accounts.length || auto.accounts.includes(a.id)),
+          (a) => schedulable(a) && (!auto.accounts.length || auto.accounts.includes(a.id)),
         )
         if (!chosen.length) throw Error('没有可用的账号')
         const targets = chosen.flatMap((a) =>
@@ -290,7 +290,7 @@ export class Engine {
       if (!row) throw Error('找不到这次检测')
       const report: Report = JSON.parse(row.body)
       const entry = list.find(
-        (a) => a.id === report.account && a.enabled && a.models.some((m) => m.id === report.model.id),
+        (a) => a.id === report.account && a.models.some((m) => m.id === report.model.id),
       )
       if (!entry) throw Error('原账号或模型不可用')
       const lost = (t: Task) => t.status === 'error' || t.status === 'cancelled'
@@ -317,7 +317,9 @@ export class Engine {
     if (mode !== 'ability' && !this.detector) throw Error('请先下载指纹参考库')
     const { tasks, spare } = plan(mode)
     return targets.map((t) => {
-      const entry = list.find((a) => a.enabled && a.id === t.account)
+      const entry = list.find((a) => a.id === t.account)
+      if (entry && !entry.enabled && (auto || t.allowDisabled !== true))
+        throw Error('账号已停用，请刷新后手动选择')
       const model = entry?.models.find((m) => m.id === t.model)
       if (!entry || !model) throw Error('账号或模型已变更，请刷新')
       if (typeof effort !== 'string' || (effort && !model.efforts.includes(effort)))

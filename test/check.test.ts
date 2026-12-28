@@ -589,3 +589,53 @@ test('a reply without a ranking is not blamed on the reference bank', () => {
   expect(r.rank!.known).toBeUndefined()
   expect(verdict(r)).toMatchObject({ kind: 'unsure', why: '数字不像模型写的' })
 })
+
+test('manual checks can pin an off account without enabling it, including a retry', async () => {
+  const seen: string[] = []
+  const off = list[2]
+  const target = { ...targets[2], allowDisabled: true }
+  const e = new Engine(
+    ':memory:',
+    async () => [off],
+    async (_, t, pin) => {
+      seen.push(pin)
+      if (seen.length === 1) throw Error('HTTP 429')
+      t.text = correct(t)
+    },
+  )
+  expect(modelsOf(off, [off], defaults.choice)).toEqual(off.models)
+  await expect(e.start({ ...input, targets: [targets[2]] })).rejects.toThrow('停用')
+  await expect(e.start({ ...input, targets: [{ ...target, model: 'demo/gone' }] })).rejects.toThrow('变更')
+  await e.start({ ...input, targets: [target] })
+  await wait(e)
+  const [r] = e.snapshot().history!
+  expect(r.account).toBe(off.id)
+  expect(verdict(r).kind).toBe('fail')
+  await e.retry(r.id)
+  await wait(e)
+  expect(seen).toEqual([off.pin, off.pin])
+  expect(verdict(e.snapshot().history![0]).kind).toBe('ok')
+  expect(off.enabled).toBeFalse()
+  e.close()
+})
+
+test('a mixed manual batch can include an off account, but even a named schedule cannot', async () => {
+  const seen: string[] = []
+  const e = new Engine(
+    ':memory:',
+    async () => list,
+    async (_, t, pin) => {
+      seen.push(pin)
+      t.text = correct(t)
+    },
+  )
+  await e.start({ ...input, targets: [targets[0], { ...targets[2], allowDisabled: true }] })
+  await wait(e)
+  expect(seen).toEqual([list[0].pin, list[2].pin])
+  e.configure(schedule({ accounts: [list[2].id] }), 0)
+  await e.tick(12 * hour)
+  await wait(e)
+  expect(e.snapshot().issue).toContain('没有可用的账号')
+  expect(seen).toHaveLength(2)
+  e.close()
+})

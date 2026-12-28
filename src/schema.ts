@@ -13,7 +13,7 @@ export type Account = {
   enabled: boolean
   models: Model[]
 }
-export type Target = { account: string; model: string }
+export type Target = { account: string; model: string; allowDisabled?: boolean }
 export type Step = { text: string; calc: string; value: string }
 /** `prompt` is what the model sees. `ask`, `code` and `items` are the same question laid out for people. */
 export type Question = {
@@ -119,7 +119,9 @@ export function sameModel(a: string, b: string) {
   const [x, y] = [release(a), release(b)]
   return x.base === y.base && (!x.day || !y.day || x.day === y.day)
 }
-export const usable = (a: Account) => a.enabled && a.models.length > 0
+// Magpie permits explicitly pinned requests even when normal routing is off.
+export const usable = (a: Account) => a.models.length > 0
+export const schedulable = (a: Account) => a.enabled && usable(a)
 /** The provider's current models: the saved ones, else the first model of its first usable account. */
 export function groupModels(provider: string, list: Account[], choice: Choice): string[] {
   const mine = list.filter((a) => a.provider === provider && usable(a))
