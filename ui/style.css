@@ -433,7 +433,9 @@ input[role='switch']:checked::before {
 .auto .pop {
   top: 38px;
   right: 0;
-  width: 368px;
+  width: 388px;
+  max-height: min(560px, 78vh);
+  overflow-y: auto;
   max-width: 100%;
   border-radius: 14px;
 }
@@ -455,6 +457,41 @@ input[role='switch']:checked::before {
 }
 .auto .note {
   margin: 0 16px 10px;
+}
+.auto .scope {
+  margin: 0 16px 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--soft);
+  font-size: 12px;
+}
+.scope summary {
+  gap: 4px;
+  min-height: 22px;
+  padding: 0;
+  flex-wrap: wrap;
+  cursor: pointer;
+  font-weight: 500;
+}
+.scope p {
+  margin-top: 4px;
+  color: var(--dim);
+}
+.scope p.unsure {
+  color: var(--amber);
+}
+.scope ul {
+  margin: 5px 0;
+  padding: 0;
+  list-style: none;
+  max-height: 120px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--dim);
+}
+.scope li {
+  display: block;
+  padding-block: 2px;
 }
 .auto .foot {
   margin: 0;
@@ -525,7 +562,7 @@ input[role='switch']:checked::before {
   background: var(--card);
 }
 .list {
-  flex: 0 0 316px;
+  flex: 0 0 clamp(316px, 32vw, 368px);
   padding: 0 6px 8px;
 }
 .list.long {
@@ -647,6 +684,7 @@ input[type='checkbox']:not([role]) {
   overflow-wrap: anywhere;
 }
 .row .who > span {
+  text-wrap: balance;
   font-weight: 500;
   line-height: 1.35;
 }

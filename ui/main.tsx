@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Check, Clock } from 'lucide-react'
-import type { Account, Auto, Choice, Mode, Model, Report, Settings, Snapshot } from '../src/schema'
-import { calls, complete, defaults, groupModels, modelsOf, MOST, PARALLEL, usable, verdict } from '../src/schema'
+import { Check, ChevronRight, Clock } from 'lucide-react'
+import type { Account, Auto, Choice, Mode, Model, Report, Settings, Snapshot, Target } from '../src/schema'
+import { calls, complete, defaults, groupModels, modelsOf, MOST, PARALLEL, schedulePlan, usable, verdict } from '../src/schema'
 import { Glyph, going, Mark, Menu, ModelMenu, ModelPicks, modes, Segments, short, span, Trend, when } from './parts'
 import { Detail } from './Detail'
 import './theme'
@@ -33,21 +33,38 @@ const keyOf = (account: string, model = '') => account + '|' + model
 type State = Snapshot & { history: Report[] }
 const empty: State = { active: [], history: [], rev: '', busy: false, bank: '', settings: defaults }
 
+const asTarget = (x: Row): Target => ({
+  account: x.account.id,
+  model: x.model!.id,
+  allowDisabled: !x.account.enabled,
+})
+
 function AutoMenu({
-  auto,
-  count,
+  accounts,
+  settings,
   picks,
   next,
+  saving,
   save,
 }: {
-  auto: Auto
-  count: number
-  picks: string[]
+  accounts: Account[]
+  settings: Settings
+  picks: Row[]
   next?: number
+  saving: boolean
   save: (next: Partial<Auto>) => void
 }) {
-  const some = picks.length || auto.accounts.length
-  const daily = (count * 24) / auto.hours
+  const { auto } = settings
+  const { targets, skipped } = schedulePlan(accounts, settings)
+  const fixed = !!auto.targets || !!auto.accounts.length
+  const byId = new Map(accounts.map((a) => [a.id, a]))
+  const count = new Set(targets.map((t) => t.account)).size
+  const off = new Set(targets.filter((t) => !byId.get(t.account)?.enabled).map((t) => t.account)).size
+  const pickedOff = new Set(picks.filter((x) => !x.account.enabled).map((x) => x.account.id)).size
+  const applied = auto.targets?.length === picks.length && picks.every((x) =>
+    auto.targets?.some((t) => t.account === x.account.id && t.model === x.model?.id &&
+      t.allowDisabled === !x.account.enabled))
+  const estimate = (n: number) => span(calls(auto.mode), (n * 24) / auto.hours)
   return (
     <Menu
       label={
@@ -63,34 +80,67 @@ function AutoMenu({
         <>
           <label className="line">
             <b>自动检测</b>
-            <input type="checkbox" role="switch" checked={auto.on} onChange={() => save({ on: !auto.on })} />
+            <input type="checkbox" role="switch" disabled={saving} checked={auto.on} onChange={() => save({ on: !auto.on })} />
           </label>
           <div className="line">
             多久一次
             <Segments
-              name="多久一次"
+              name="多久一次" disabled={saving}
               value={auto.hours}
               options={[6, 12, 24].map((id) => ({ id, name: id + ' 小时' }))}
               onPick={(hours) => save({ hours })}
             />
           </div>
           <div className="line">
-            测哪些
+            检测范围
             <Segments
-              name="测哪些"
-              value={auto.accounts.length ? 'some' : 'all'}
+              name="检测范围"
+              disabled={saving}
+              value={!fixed ? 'enabled' : picks.length && !applied ? 'pending' : 'fixed'}
               options={[
-                { id: 'all', name: '已启用账号' },
-                { id: 'some', name: some ? `选中的 ${some} 个` : '选中的账号', disabled: !some },
+                { id: 'enabled', name: '全部已启用' },
+                { id: 'fixed', name: picks.length
+                  ? applied ? `已应用 ${picks.length} 项` : `应用勾选 ${picks.length} 项`
+                  : fixed ? '指定范围' : '按勾选', disabled: !picks.length || applied },
               ]}
-              onPick={(id) => save({ accounts: id === 'all' ? [] : picks.length ? picks : auto.accounts })}
+              onPick={(id) => {
+                if (id === 'enabled') save({ accounts: [], targets: undefined })
+                else if (picks.length) save({
+                  accounts: [...new Set(picks.map((x) => x.account.id))],
+                  targets: picks.map(asTarget),
+                })
+              }}
             />
           </div>
-          {!some && <p className="note">只测一部分时，先在列表里勾选账号。</p>}
+          <div className="scope">
+            <details>
+              <summary>
+                <ChevronRight size={13} aria-hidden />
+                当前计划 · {count} 个账号 · {targets.length} 项
+                {!!off && <span className="unsure">（含 {off} 个未启用）</span>}
+              </summary>
+              <ul>
+                {targets.map((t) => (
+                  <li key={keyOf(t.account, t.model)}>
+                    {byId.get(t.account)?.name} · {short(t.model)}
+                    {!byId.get(t.account)?.enabled && <span className="unsure"> · 未启用</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+            {!!skipped && <p className="unsure">{skipped} 项不可用，已跳过。请重新勾选。</p>}
+            {!!picks.length && !applied ? (
+              <p>应用后每天约 {estimate(picks.length)} 次请求{pickedOff
+                ? `，含 ${pickedOff} 个未启用账号，会消耗其额度。`
+                : '。'}</p>
+            ) : !picks.length ? (
+              <p>{fixed ? '重新勾选并应用可替换当前计划。' : '先在列表勾选，再点「应用勾选」固定账号和模型。'}</p>
+            ) : null}
+          </div>
           <div className="line">
             怎么测
             <Segments
-              name="怎么测"
+              name="怎么测" disabled={saving}
               value={auto.mode}
               options={[
                 { id: 'lite', name: '省额度' },
@@ -109,7 +159,7 @@ function AutoMenu({
             />
           </label>
           <p className="note foot">
-            每天约 {span(calls(auto.mode), daily)} 次请求。只测已启用账号，Magpie 开着时才会运行。
+            {auto.on ? '每天约' : '开启后每天约'} {estimate(targets.length)} 次请求。Magpie 开着时才会运行。
             {next && `下次 ${when(next)}。`}
           </p>
         </>
@@ -312,9 +362,9 @@ function App() {
 
   const picked = all.filter((x) => chosen.includes(x.key))
   const enabled = all.filter((x) => x.account.enabled)
-  const targets = picked.length ? picked : enabled
+  const targets = chosen.length ? picked : enabled
   const hasDisabled = all.length > enabled.length
-  const showPicks = all.length > 1 || hasDisabled
+  const showPicks = all.length > 0
   const people = (list: Row[]) => [...new Set(list.map((x) => x.account.id))]
   const levelsOf = (list: Row[]) => {
     const sets = list.map((x) => x.model!.efforts)
@@ -326,11 +376,7 @@ function App() {
   async function start(list: Row[]) {
     if (needBank && !(await post('bank'))) return
     const ok = await post('start', {
-      targets: list.map((x) => ({
-        account: x.account.id,
-        model: x.model!.id,
-        allowDisabled: !x.account.enabled,
-      })),
+      targets: list.map(asTarget),
       mode,
       timeout,
       effort: levelsOf(list).includes(effort) ? effort : '',
@@ -374,9 +420,6 @@ function App() {
     }
     setOpen(keyOf(account.id, id))
   }
-  const autoCount = enabled.filter(
-    (x) => !auto.accounts.length || auto.accounts.includes(x.account.id),
-  ).length
   const warning = error || state.issue || offline
   const nameOf = (id?: string) => accounts.find((a) => a.id === id)?.name ?? ''
 
@@ -407,9 +450,10 @@ function App() {
                 : '参考库未下载'}
         </button>
         <AutoMenu
-          auto={auto}
-          count={autoCount}
-          picks={people(picked.filter((x) => x.account.enabled))}
+          accounts={accounts}
+          settings={settings}
+          picks={picked}
+          saving={!!pending}
           next={state.next}
           save={(next) => saveSettings({ auto: { ...auto, ...next } })}
         />
@@ -476,16 +520,21 @@ function App() {
                 : needBank
                   ? '下载参考库并检测'
                   : picked.length
-                    ? `检测选中的 ${picked.length} 个`
+                    ? `检测选中的 ${picked.length} 项`
                     : hasDisabled ? '检测已启用' : '检测全部'}
             </button>
           </div>
           <div className="note">
             <span>{way.info}</span>
+            {chosen.length > picked.length && (
+              <button className="plain" onClick={() => setChosen(picked.map((x) => x.key))}>
+                清除 {chosen.length - picked.length} 项失效勾选
+              </button>
+            )}
             {hasDisabled && (
               <span>{picked.some((x) => !x.account.enabled)
-                ? '包含未启用账号，仅本次检测会使用其额度。'
-                : '未启用账号需手动勾选或单独检测。'}</span>
+                ? '包含未启用账号，会使用其额度。'
+                : '未启用账号可单独检测，或勾选后加入计划。'}</span>
             )}
             <span>
               {targets.length > 0 &&
@@ -527,7 +576,7 @@ function App() {
                 onPick={(on) => setChosen(on ? all.map((x) => x.key) : [])}
               />
             )}
-            <h2>{picked.length ? `已选 ${picked.length} 个` : `${testable.length} 个账号`}</h2>
+            <h2>{picked.length ? `已选 ${picked.length} 项` : `${testable.length} 个账号`}</h2>
             {!busy && tested > 0 && (
               <small className={drops ? 'drop' : 'ok'}>{drops ? `${drops} 个疑似降了` : '没有发现降级'}</small>
             )}

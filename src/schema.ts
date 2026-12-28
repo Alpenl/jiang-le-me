@@ -78,8 +78,10 @@ export type Report = {
 export type Auto = {
   on: boolean
   hours: number
-  /** Empty means every enabled account. */
+  /** Legacy selection. Empty without targets means every enabled account. */
   accounts: string[]
+  /** Explicit, non-empty selection captured when the user applies checked rows. */
+  targets?: Target[]
   mode: 'lite' | 'both'
   notify: boolean
 }
@@ -136,6 +138,28 @@ export function modelsOf(a: Account, list: Account[], choice: Choice): Model[] {
   if (own.length) return own
   const group = has(groupModels(a.provider, list, choice))
   return group.length ? group : a.models.slice(0, 1)
+}
+
+/** Both the menu estimate and the timer must use the same account/model pairs.
+ * Old account-only schedules stay enabled-only until the user replaces them. */
+export function schedulePlan(list: Account[], { auto, choice }: Settings) {
+  if (auto.targets) {
+    const targets = auto.targets.filter((target) => {
+      const account = list.find((a) => a.id === target.account)
+      return account && (account.enabled || target.allowDisabled === true)
+        && account.models.some((model) => model.id === target.model)
+    })
+    return { targets, skipped: auto.targets.length - targets.length }
+  }
+  const chosen = list.filter(
+    (a) => schedulable(a) && (!auto.accounts.length || auto.accounts.includes(a.id)),
+  )
+  return {
+    targets: chosen.flatMap((a): Target[] =>
+      modelsOf(a, list, choice).map((m) => ({ account: a.id, model: m.id })),
+    ),
+    skipped: Math.max(0, auto.accounts.length - chosen.length),
+  }
 }
 
 export const complete = (r: Report) => r.tasks.filter((t) => t.status === 'done').length

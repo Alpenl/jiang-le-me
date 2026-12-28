@@ -9,7 +9,7 @@ import {
   MOST,
   PARALLEL,
   sameModel,
-  schedulable,
+  schedulePlan,
   verdict,
   type Mode,
   type Report,
@@ -144,8 +144,26 @@ export function parseSettings(value: any): Settings {
     a.accounts.some((x: unknown) => typeof x !== 'string')
   )
     throw bad()
+  const auto: Settings['auto'] = {
+    on: a.on, hours: a.hours, accounts: [...new Set<string>(a.accounts)], mode: a.mode, notify: a.notify,
+  }
+  if (a.targets !== undefined) {
+    if (!Array.isArray(a.targets) || !a.targets.length || a.targets.length > LIMIT) throw bad()
+    const seen = new Set<string>()
+    const targets: Target[] = a.targets.map((t: Target) => {
+      if (!t || typeof t.account !== 'string' || !t.account || typeof t.model !== 'string' || !t.model ||
+        (t.allowDisabled !== undefined && typeof t.allowDisabled !== 'boolean')) throw bad()
+      const id = JSON.stringify([t.account, t.model])
+      if (seen.has(id)) throw bad()
+      seen.add(id)
+      return { account: t.account, model: t.model, allowDisabled: t.allowDisabled === true }
+    })
+    auto.targets = targets
+    // Keep a compatible, bounded account list for older clients.
+    auto.accounts = [...new Set(targets.map((t) => t.account))]
+  }
   return {
-    auto: { on: a.on, hours: a.hours, accounts: a.accounts, mode: a.mode, notify: a.notify },
+    auto,
     choice: { group: map(value.choice?.group), own: map(value.choice?.own) },
   }
 }
@@ -244,7 +262,8 @@ export class Engine {
     if (!next.auto.on) this.next = undefined
     else if (!old.on || old.hours !== next.auto.hours || !this.next)
       this.next = now + next.auto.hours * 3_600_000
-    if (!next.auto.on || !old.on) this.autoIssue = undefined
+    if (!next.auto.on || !old.on || JSON.stringify(old) !== JSON.stringify(next.auto))
+      this.autoIssue = undefined
     this.settings = next
     this.persist()
   }
@@ -259,13 +278,8 @@ export class Engine {
     if (!auto.on || !this.next || now < this.next || this.busy) return
     try {
       await this.begin(async (list) => {
-        const chosen = list.filter(
-          (a) => schedulable(a) && (!auto.accounts.length || auto.accounts.includes(a.id)),
-        )
-        if (!chosen.length) throw Error('没有可用的账号')
-        const targets = chosen.flatMap((a) =>
-          modelsOf(a, list, choice).map((m) => ({ account: a.id, model: m.id })),
-        )
+        const { targets } = schedulePlan(list, { auto, choice })
+        if (!targets.length) throw Error('计划中的账号或模型均不可用，请检查检测范围')
         return this.jobs(
           { targets, mode: auto.mode, timeout: 120, effort: '', parallel: PARALLEL },
           list,
@@ -318,7 +332,7 @@ export class Engine {
     const { tasks, spare } = plan(mode)
     return targets.map((t) => {
       const entry = list.find((a) => a.id === t.account)
-      if (entry && !entry.enabled && (auto || t.allowDisabled !== true))
+      if (entry && !entry.enabled && t.allowDisabled !== true)
         throw Error('账号已停用，请刷新后手动选择')
       const model = entry?.models.find((m) => m.id === t.model)
       if (!entry || !model) throw Error('账号或模型已变更，请刷新')

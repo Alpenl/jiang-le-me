@@ -11,7 +11,7 @@ import { catalog, publicAccount } from '../src/catalog'
 import { parsePayload, sample, routeStatus } from '../src/stream'
 import { command } from '../src/notify'
 import { fetchBank } from '../src/bank'
-import { defaults, modelsOf, sameModel, verdict, type Auto, type Report, type Task } from '../src/schema'
+import { calls, defaults, modelsOf, sameModel, schedulePlan, verdict, type Auto, type Report, type Task } from '../src/schema'
 import type { Detector } from 'lmfpd-sdk'
 
 const list = catalog(
@@ -619,7 +619,7 @@ test('manual checks can pin an off account without enabling it, including a retr
   e.close()
 })
 
-test('a mixed manual batch can include an off account, but even a named schedule cannot', async () => {
+test('a mixed manual batch can include an off account while legacy schedules stay enabled-only', async () => {
   const seen: string[] = []
   const e = new Engine(
     ':memory:',
@@ -635,7 +635,65 @@ test('a mixed manual batch can include an off account, but even a named schedule
   e.configure(schedule({ accounts: [list[2].id] }), 0)
   await e.tick(12 * hour)
   await wait(e)
-  expect(e.snapshot().issue).toContain('没有可用的账号')
+  expect(e.snapshot().issue).toContain('计划中的账号或模型均不可用')
   expect(seen).toHaveLength(2)
   e.close()
+})
+
+test('an applied schedule pins all three selected accounts, including the off account, after restart', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'jlm-schedule-')), 'plan.sqlite')
+  const selected = targets.map((t, index) => ({ ...t, allowDisabled: !list[index].enabled }))
+  const first = new Engine(path, async () => list)
+  first.configure(schedule({ hours: 6, mode: 'both', accounts: [list[0].id, list[1].id] }), 0)
+  const previous = first.snapshot()
+  expect(schedulePlan(list, previous.settings).targets).toHaveLength(2)
+  first.configure(schedule({ hours: 6, mode: 'both', targets: selected }), hour)
+  expect(first.snapshot().next).toBe(6 * hour)
+  first.close()
+
+  const seen: string[] = []
+  const e = new Engine(path, async () => list, async (_, t, pin) => {
+    seen.push(pin)
+    t.text = t.kind === 'ability' ? correct(t) : '1'
+  })
+  ;(e as unknown as { detector: unknown }).detector = bank()
+  const settings = e.snapshot().settings
+  expect(settings.auto.accounts).toEqual(list.map((a) => a.id))
+  expect(schedulePlan(list, settings)).toEqual({ targets: selected, skipped: 0 })
+  expect(settings.auto.targets!.length * calls(settings.auto.mode)[1] * 24 / settings.auto.hours).toBe(48)
+  await e.tick(6 * hour)
+  await wait(e)
+  for (const a of list) expect(seen.filter((pin) => pin === a.pin)).toHaveLength(4)
+  expect(e.snapshot().history!.every((r) => r.auto)).toBeTrue()
+  expect(e.snapshot().next).toBe(12 * hour)
+  expect(list[2].enabled).toBeFalse()
+  e.close()
+  await rm(path, { force: true })
+})
+
+test('fixed schedules preserve specific account/model pairs even if the group changes', () => {
+  const other = { ...list[0].models[0], id: 'demo/n' }
+  const accounts = list.map((a) => ({ ...a, models: [...a.models, other] }))
+  const fixed = parseSettings(schedule({ targets: [targets[0], { ...targets[1], model: other.id }] }))
+  fixed.choice = { own: {}, group: { demo: ['demo/m', 'demo/n'] } }
+  const planned = schedulePlan(accounts, fixed)
+  expect(planned.targets.map((t) => t.model)).toEqual(['demo/m', 'demo/n'])
+  expect(schedulePlan(list, fixed)).toEqual({ targets: planned.targets.slice(0, 1), skipped: 1 })
+  expect(schedulePlan(accounts.map((a) => ({ ...a, enabled: false })), fixed).targets).toHaveLength(0)
+  expect(schedulePlan(accounts, schedule({})).targets).toHaveLength(2)
+  const two = parseSettings(schedule({ targets: [targets[0], { ...targets[0], model: other.id }] }))
+  expect(two.auto.accounts).toHaveLength(1)
+  expect(schedulePlan(accounts, two).targets).toHaveLength(2)
+})
+
+test('unavailable, empty and malformed selections never expand to the full directory', async () => {
+  const { engine } = rig(() => '1')
+  for (const bad of [[], [targets[0], targets[0]], [{ ...targets[2], allowDisabled: 'true' }], [null]]) {
+    expect(() => parseSettings({ ...defaults, auto: { ...defaults.auto, targets: bad } })).toThrow('设置')
+  }
+  engine.configure(schedule({ targets: [targets[2], { account: 'removed', model: 'demo/m' }] }), 0)
+  await engine.tick(12 * hour)
+  expect(engine.snapshot().history).toHaveLength(0)
+  expect(engine.snapshot().issue).toContain('不可用')
+  engine.close()
 })
