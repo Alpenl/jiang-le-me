@@ -1,0 +1,75 @@
+{
+  "name": "magpie-jiang-le-me",
+  "version": "0.1.0",
+  "description": "降了么 · Magpie 逐账号模型指纹与动态能力检测",
+  "author": "Alpenl",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Alpenl/jiang-le-me.git"
+  },
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "src",
+    "web",
+    "page",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "fingerprinting",
+    "llm-evaluation"
+  ],
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit",
+    "test": "bun test test/",
+    "dev": "bun run src/dev.ts"
+  },
+  "dependencies": {
+    "lmfpd-sdk": "0.2.2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "lucide-react": "^0.577.0",
+    "prettier": "^3.10.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.1"
+  },
+  "magpie": {
+    "name": "降了么",
+    "summary": {
+      "zh": "逐个账号核验模型指纹、测验推理与代码能力，比较本机历史表现。",
+      "en": "Compare per-account fingerprints and generated reasoning tests with local history."
+    },
+    "options": {
+      "port": 43892
+    },
+    "page": {
+      "title": "降了么",
+      "titles": {
+        "zh": "降了么",
+        "zh-TW": "降了麼",
+        "en": "降了么 · Model Check"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 43892,
+        "option": "port"
+      }
+    }
+  }
+}
