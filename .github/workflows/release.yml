@@ -53,7 +53,7 @@ jobs:
     needs: check
     if: needs.check.outputs.version != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     environment: npm
     permissions:
       contents: write
@@ -81,22 +81,41 @@ jobs:
           [[ $(gh api "$repo/commits/main" --jq .sha) == "$GITHUB_SHA" ]]
           tags=$(gh api --paginate --slurp "$repo/tags?per_page=100" | jq -c add)
           existing=$(jq -r --arg t "$tag" '.[] | select(.name==$t) | .commit.sha' <<< "$tags")
-          [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
           latest=$(gh api "$repo/releases/latest" --jq .tag_name)
           registry=https://registry.npmjs.org
-          metadata=$(curl -fsS --retry 3 "$registry/$package")
+          metadata=$(curl -fsS --retry 3 --max-time 20 "$registry/$package?commit=$GITHUB_SHA&attempt=$GITHUB_RUN_ATTEMPT")
           current=$(jq -er '."dist-tags".latest' <<< "$metadata")
           [[ $(printf '%s\n' "${latest#v}" "$current" "$VERSION" | sort -V | tail -1) == "$VERSION" ]]
+          # A later CI-only commit can re-check a completed release, never move its tag.
+          target=$GITHUB_SHA
+          if [[ "$latest" == "$tag" && "$current" == "$VERSION" ]]; then
+            target=${existing:?Missing release tag}
+          else
+            [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
+          fi
           archive=$(npm pack --ignore-scripts --silent)
           digest="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
           if ! jq -e --arg v "$VERSION" '.versions | has($v)' <<< "$metadata" >/dev/null; then
+            [[ "$target" == "$GITHUB_SHA" ]]
             npm publish "$archive" --access public --tag latest --provenance --ignore-scripts --registry="$registry"
           fi
-          for i in {1..12}; do
-            if curl -fsS "$registry/$package/latest" | jq -e --arg v "$VERSION" --arg d "$digest" \
-              '.version==$v and .dist.integrity==$d' >/dev/null; then break; fi
-            if [[ $i == 12 ]]; then echo "npm version or digest mismatch"; exit 1; fi
-            sleep 5
+          # npm accepts the tarball before the public registry and its caches update.
+          deadline=$((SECONDS + 900))
+          while true; do
+            info=$(curl -fsS --max-time 15 "$registry/$package/latest?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT&t=$SECONDS" || true)
+            if jq -e --arg v "$VERSION" '.version==$v' <<< "$info" >/dev/null; then
+              if ! jq -e --arg d "$digest" '.dist.integrity==$d' <<< "$info" >/dev/null; then
+                echo "::error::npm $VERSION has different bytes. Refusing to tag."
+                exit 1
+              fi
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::npm latest has not updated after 15 minutes. Check the registry before retrying."
+              exit 1
+            fi
+            echo "Waiting for npm latest to show $VERSION ($SECONDS seconds elapsed)"
+            sleep 15
           done
           if [[ "$latest" != "$tag" ]]; then
             notes=(--generate-notes)
@@ -104,5 +123,5 @@ jobs:
             gh release create "$tag" --target "$GITHUB_SHA" --title "降了么 $tag" --latest "${notes[@]}"
           fi
           [[ $(gh api "$repo/releases/latest" --jq .tag_name) == "$tag" ]]
-          [[ $(gh api "$repo/commits/$tag" --jq .sha) == "$GITHUB_SHA" ]]
-          echo "Verified $package@$VERSION and $tag at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          [[ $(gh api "$repo/commits/$tag" --jq .sha) == "$target" ]]
+          echo "Verified $package@$VERSION and $tag at $target" >> "$GITHUB_STEP_SUMMARY"
