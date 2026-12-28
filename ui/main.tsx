@@ -1,26 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import {
-  SlidersHorizontal,
-  RefreshCw,
-  X,
-  History,
-  ChevronRight,
-  Search,
-  Square,
-  Database,
-  LoaderCircle,
-  ArrowUpRight,
-  ShieldCheck,
-  ArrowLeft,
-} from 'lucide-react'
-import type { Account, Mode, Snapshot, Report, Target } from '../src/schema'
-import { countCalls, ability, complete } from '../src/schema'
-import { modes, modeInfo, pct, seconds, short, stamp, avg, Badge, Result, Sample } from './Report'
-import { Workbench } from './Workbench'
+import type { Account, Auto, Choice, Mode, Report, Settings, Snapshot } from '../src/schema'
+import { calls, defaults, groupModel, modelOf, usable, verdict } from '../src/schema'
+import { Bars, going, Menu, ModelMenu, modes, Segments, short, span, Trend, when } from './parts'
+import { Detail } from './Detail'
 import './theme'
 import './style.css'
-import './workbench.css'
 
 const key = document.querySelector<HTMLMetaElement>('meta[name=jlm-session]')!.content
 let reloading = false
@@ -39,524 +24,494 @@ async function api(path: string, body?: object) {
   if (!response.ok) throw Error(value.error || '本机服务异常')
   return value
 }
-function Detail({
-  r,
-  old,
-  close,
-  retry,
+
+type State = Snapshot & { history: Report[] }
+const empty: State = { active: [], history: [], rev: '', busy: false, bank: '', settings: defaults }
+
+function AutoMenu({
+  auto,
+  count,
+  picks,
+  save,
 }: {
-  r: Report
-  old?: Report
-  close: () => void
-  retry?: (index: number) => void
+  auto: Auto
+  count: number
+  picks: string[]
+  save: (next: Partial<Auto>) => void
 }) {
-  const rank = r.rank
+  const some = picks.length || auto.accounts.length
+  const daily = (count * 24) / auto.hours
   return (
-    <div className="overlay" onClick={close}>
-      <section className="drawer" role="dialog" aria-label="检测报告" onClick={(e) => e.stopPropagation()}>
-        <div className="flex">
-          <button className="plain" onClick={close}>
-            <ArrowLeft />
-            返回
-          </button>
-          <span className="push dim">{stamp(r.started)}</span>
-          <Badge r={r} />
-        </div>
-        <h2>{r.name}</h2>
-        <p>
-          {r.model.id} · {r.model.api} · {r.effort || '默认推理'}{' '}
-        </p>
-        <div className="summary">
-          <div>
-            <small>完成请求</small>
-            <strong>
-              {complete(r)} / {r.tasks.length}
-            </strong>
+    <Menu
+      label={auto.on ? `每 ${auto.hours} 小时自动测` : '自动检测'}
+      name={auto.on ? `自动检测，每 ${auto.hours} 小时` : '自动检测'}
+      className="auto"
+    >
+      {() => (
+        <>
+          <label className="line">
+            <b>自动检测</b>
+            <input type="checkbox" role="switch" checked={auto.on} onChange={() => save({ on: !auto.on })} />
+          </label>
+          <div className="line">
+            多久一次
+            <Segments
+              name="多久一次"
+              value={auto.hours}
+              options={[6, 12, 24].map((id) => ({ id, name: id + ' 小时' }))}
+              onPick={(hours) => save({ hours })}
+            />
           </div>
-          <div>
-            <small>平均首段文本</small>
-            <strong>{seconds(avg(r))}</strong>
+          <div className="line">
+            测哪些
+            <Segments
+              name="测哪些"
+              value={auto.accounts.length ? 'some' : 'all'}
+              options={[
+                { id: 'all', name: '全部账号' },
+                { id: 'some', name: some ? `选中的 ${some} 个` : '选中的账号', disabled: !some },
+              ]}
+              onPick={(id) => save({ accounts: id === 'all' ? [] : picks.length ? picks : auto.accounts })}
+            />
           </div>
-          <div>
-            <small>累计请求</small>
-            <strong>{r.attempts} 次</strong>
+          {!some && <p className="note">只测一部分时，先在列表里勾选账号。</p>}
+          <div className="line">
+            怎么测
+            <Segments
+              name="怎么测"
+              value={auto.mode}
+              options={[
+                { id: 'lite', name: '省额度' },
+                { id: 'both', name: '综合检测' },
+              ]}
+              onPick={(mode) => save({ mode })}
+            />
           </div>
-        </div>
-        {old && (
-          <p className="meta">
-            上次同配置 · {stamp(old.started)}　首段文本 {seconds(avg(old))}　{old.rank?.top || ''}{' '}
-            {ability(old) ? ability(old)!.filter((g) => g.pass).length + '/4 题' : ''}
-          </p>
-        )}
-        {r.scoreError && <p className="red">{r.scoreError}</p>}
-        {rank && (
-          <div className="rank">
-            <div className="flex">
-              <b>
-                {
-                  {
-                    match: '指纹一致',
-                    different: '候选与声明不同',
-                    partial: '初步排名',
-                    unknown: '证据不足',
-                  }[rank.status]
-                }{' '}
-                · {rank.used}/3
-              </b>
-              <small className="push">参考库 {r.bank?.slice(0, 10)}</small>
-            </div>
-            {rank.candidates.map((c, i) => (
-              <div key={c.name} className="flex">
-                <small>0{i + 1}</small>
-                <span>{c.name}</span>
-                <code className="push">{c.score?.toFixed(3)}</code>
-              </div>
-            ))}
-            <small>
-              右侧为排名分。首位库内概率 {pct(rank.probability)}。
-              {rank.used < 3 ? '需三份有效样本才能校准。' : '候选仅限参考库，不能证明模型身份。'}
-            </small>
-          </div>
-        )}
-        {r.tasks.map((t, i) => (
-          <Sample
-            key={i}
-            t={t}
-            i={i}
-            retry={retry && ['error', 'cancelled'].includes(t.status) ? () => retry(i) : undefined}
-          />
-        ))}
-      </section>
-    </div>
+          <label className="line">
+            疑似降了时通知我
+            <input
+              type="checkbox"
+              role="switch"
+              checked={auto.notify}
+              onChange={() => save({ notify: !auto.notify })}
+            />
+          </label>
+          <p className="note foot">每天约 {span(calls(auto.mode), daily)} 次请求。Magpie 开着时才会运行。</p>
+        </>
+      )}
+    </Menu>
   )
 }
 
 function App() {
-  const [entries, setEntries] = useState<Account[]>([])
-  const [state, setState] = useState<Snapshot>({ active: [], history: [], busy: false, bank: '' })
-  const [loading, setLoading] = useState(true),
-    [pending, setPending] = useState(false),
-    [error, setError] = useState('')
-  const [tab, setTab] = useState('检测'),
-    [mode, setMode] = useState<Mode>('both')
-  const [models, setModels] = useState<Record<string, string>>({}),
-    [chosen, setChosen] = useState<string[]>([])
-  const [timeout, setTime] = useState(120),
+  const [accounts, setAccounts] = useState<Account[]>([])
+  const [state, setState] = useState(empty)
+  const [ready, setReady] = useState(false),
+    [pending, setPending] = useState(''),
+    [error, setError] = useState(''),
+    [offline, setOffline] = useState('')
+  const [mode, setMode] = useState<Mode>('both'),
     [effort, setEffort] = useState(''),
-    [settings, showSettings] = useState(false)
-  const [filter, setFilter] = useState(''),
-    [query, setQuery] = useState(''),
-    [report, setReport] = useState('')
-  const lock = state.busy || pending
-  const req = useRef(0)
+    [timeout, setTime] = useState(120)
+  const [chosen, setChosen] = useState<string[]>([]),
+    [open, setOpen] = useState(''),
+    [query, setQuery] = useState('')
+  const req = useRef(0),
+    rev = useRef(''),
+    read = useRef(0)
+
+  function accept(next: Snapshot) {
+    rev.current = next.rev
+    setState((old) => ({ ...next, history: next.history ?? old.history }))
+  }
   async function sync() {
     const id = ++req.current
     try {
-      const next = await api('state')
-      if (id === req.current) setState(next)
+      const next = await api('state?rev=' + encodeURIComponent(rev.current))
+      if (id === req.current) accept(next)
     } catch (e) {
-      setError((e as Error).message)
+      if (id === req.current) setError((e as Error).message)
     }
   }
   async function refresh() {
-    setLoading(true)
-    setError('')
+    if (Date.now() - read.current < 3000) return
+    read.current = Date.now()
     try {
-      const data: Account[] = await api('accounts')
-      setEntries(data)
-      setModels((m) =>
-        Object.fromEntries(
-          data.map((a) => [a.id, a.models.find((x) => x.id === m[a.id])?.id || a.models[0]?.id || '']),
-        ),
-      )
-      setChosen((c) => c.filter((id) => data.some((a) => a.id === id && a.enabled && a.models.length)))
+      const list: Account[] = await api('accounts')
+      setAccounts(list)
+      setChosen((c) => c.filter((id) => list.some((a) => a.id === id && usable(a))))
+      setOffline('')
     } catch (e) {
-      setError((e as Error).message)
+      setOffline((e as Error).message)
     } finally {
-      setLoading(false)
+      setReady(true)
     }
   }
   useEffect(() => {
     void refresh()
     void sync()
+    const back = () => {
+      if (!document.hidden) void refresh()
+    }
+    window.addEventListener('focus', back)
+    document.addEventListener('visibilitychange', back)
+    return () => {
+      window.removeEventListener('focus', back)
+      document.removeEventListener('visibilitychange', back)
+    }
+  }, [])
+  useEffect(() => {
     const esc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setReport('')
+      if (e.key === 'Escape') setOpen('')
     }
     window.addEventListener('keydown', esc)
     return () => window.removeEventListener('keydown', esc)
   }, [])
   useEffect(() => {
-    const t = setInterval(sync, state.busy ? 700 : 7000)
+    const t = setInterval(sync, state.busy ? 700 : 5000)
     return () => clearInterval(t)
   }, [state.busy])
+
   async function post(path: string, body: object = {}) {
-    setPending(true)
+    setPending(path)
     setError('')
     req.current++
     try {
       const next = await api(path, body)
       req.current++
-      setState(next)
-      if (tab !== '检测' && path === 'start' && next.active.length === 1) setReport(next.active[0].id)
+      accept(next)
+      return true
     } catch (e) {
       setError((e as Error).message)
+      return false
     } finally {
-      setPending(false)
+      setPending('')
     }
   }
-  const targets: Target[] = chosen.map((account) => ({ account, model: models[account] }))
-  const names = new Map(entries.map((a) => [a.id, a.name]))
-  const accountName = (r: Report) => names.get(r.account) ?? r.name
-  const combined = [...state.active, ...state.history.filter((h) => !state.active.some((a) => a.id === h.id))]
-  const detail = combined.find((r) => r.id === report)
-  const selectedModels = entries
-    .filter((a) => chosen.includes(a.id))
-    .map((a) => a.models.find((m) => m.id === models[a.id]))
-  const levels =
-    selectedModels[0]?.efforts.filter((l) => selectedModels.every((m) => m?.efforts.includes(l))) || []
-  const effective = levels.includes(effort) ? effort : ''
-  const visible = entries.filter(
-    (a) =>
-      (!filter || filter === a.provider) &&
-      [a.provider, a.name, models[a.id]].join(' ').toLowerCase().includes(query.trim().toLowerCase()),
-  )
-  const available = visible.filter((a) => a.enabled && a.models.length)
-  const all = available.length > 0 && available.every((a) => chosen.includes(a.id))
-  function toggle(ids: string[], on: boolean) {
-    setChosen((c) => (on ? [...new Set([...c, ...ids])] : c.filter((x) => !ids.includes(x))))
+
+  const { busy, settings } = state
+  const lock = busy || !!pending
+  const { auto, choice } = settings
+  const saveSettings = (next: Partial<Settings>) => post('settings', { ...settings, ...next })
+  const saveChoice = (next: Partial<Choice>) => saveSettings({ choice: { ...choice, ...next } })
+
+  const live = accounts.filter(usable)
+  const model = new Map(live.map((a) => [a.id, modelOf(a, accounts, choice)]))
+  const current = new Map(state.active.map((r) => [r.account, r]))
+  const saved = state.history
+    .filter((h) => !state.active.some((r) => r.id === h.id && !r.ended))
+    .sort((a, b) => a.started - b.started)
+  const runsOf = (a: Account) =>
+    saved.filter((r) => r.account === a.id && r.model.id === model.get(a.id)?.id).slice(-8)
+  const last = new Map(live.map((a) => [a.id, runsOf(a).at(-1)]))
+
+  // Headline: the answer first, then the counts behind it.
+  const tally = { drop: 0, ok: 0, plain: 0, unsure: 0, fail: 0, none: 0 }
+  for (const r of last.values()) {
+    const v = r && verdict(r)
+    tally[!v ? 'none' : v.kind === 'ok' && !r.rank ? 'plain' : v.kind]++
   }
-  const old =
-    detail &&
-    state.history.find(
-      (h) =>
-        h.id !== detail.id &&
-        h.started < detail.started &&
-        h.account === detail.account &&
-        h.model.id === detail.model.id &&
-        h.mode === detail.mode &&
-        h.effort === detail.effort &&
-        h.bank === detail.bank,
-    )
+  const tested = live.length - tally.none
+  const words = [
+    [tally.ok, '个没降'],
+    [tally.plain, '个答题正常'],
+    [tally.unsure, '个拿不准'],
+    [tally.fail, '个没测成'],
+    [tally.none, '个还没测'],
+  ]
+    .filter(([n]) => n)
+    .map(([n, text]) => n + ' ' + text)
+    .join('，')
+  const done = state.active.filter((r) => r.ended).length
+  let title = '看看你的账号降了没'
+  let subtitle = `已从 Magpie 读到 ${live.length} 个可用账号，还没有检测过。`
+  if (busy) {
+    title = state.active.length ? `正在检测，完成 ${done} / ${state.active.length}` : '正在准备'
+    subtitle = '账号逐个检测，可以离开这个页面，回来再看。'
+  } else if (tested) {
+    title = tally.drop
+      ? `${tally.drop} 个账号疑似降了`
+      : tally.ok === live.length
+        ? `${live.length} 个账号都没降`
+        : '没有发现降级'
+    subtitle = words && words + '。'
+  } else if (!live.length) {
+    title = ready ? '没有可检测的账号' : '正在读取账号'
+    subtitle = ready ? '在 Magpie 里启用一个账号，再回到这里。' : ''
+  }
+  if (!busy && state.next) subtitle += `下次自动检测 ${when(state.next)}。`
+
+  const picked = live.filter((a) => chosen.includes(a.id))
+  const targets = picked.length ? picked : live
+  const levelsOf = (list: Account[]) => {
+    const sets = list.map((a) => model.get(a.id)!.efforts)
+    return (sets[0] ?? []).filter((l) => sets.every((s) => s.includes(l)))
+  }
+  const levels = levelsOf(targets)
   const needBank = !state.bank && mode !== 'ability'
-  const done = state.active.filter((x) => x.ended).length
-  const monitoring = tab === '账号看板'
-  const calls = chosen.length * countCalls(mode)
-  const warning = error || state.issue
+  async function start(list: Account[]) {
+    if (needBank && !(await post('bank'))) return
+    const ok = await post('start', {
+      targets: list.map((a) => ({ account: a.id, model: model.get(a.id)!.id })),
+      mode,
+      timeout,
+      effort: levelsOf(list).includes(effort) ? effort : '',
+    })
+    if (ok) setChosen([])
+  }
+
+  const search = query.trim().toLowerCase()
+  const shown = accounts.filter((a) =>
+    [a.providerName, a.name, model.get(a.id)?.id ?? ''].join(' ').toLowerCase().includes(search),
+  )
+  const groups = [...new Set(shown.map((a) => a.provider))].map((provider) => {
+    const rows = shown.filter((a) => a.provider === provider)
+    const all = accounts.filter((a) => a.provider === provider && usable(a))
+    return {
+      provider,
+      name: rows[0].providerName,
+      rows,
+      ready: rows.filter(usable).map((a) => a.id),
+      model: groupModel(provider, accounts, choice),
+      models: [...new Set(all.flatMap((a) => a.models.map((m) => m.id)))],
+    }
+  })
+  const toggle = (ids: string[], on: boolean) =>
+    setChosen((c) => (on ? [...new Set([...c, ...ids])] : c.filter((x) => !ids.includes(x))))
+
+  const detail = accounts.find((a) => a.id === open)
+  const autoCount = auto.accounts.length
+    ? live.filter((a) => auto.accounts.includes(a.id)).length
+    : live.length
+  const warning = error || state.issue || offline
+  const name = modes.find((m) => m.id === mode)!.name
+
   return (
-    <>
-      <main className="wrap">
-        <header className="flex">
-          {window === window.parent && <h1>降了么</h1>}
-          <nav className="seg">
-            {['检测', '账号看板', '历史记录'].map((t) => (
-              <button aria-pressed={tab === t} key={t} onClick={() => setTab(t)}>
-                {t}
-              </button>
-            ))}
-          </nav>
-          <span className="push bank">
-            <Database />
-            {state.bank ? '参考库 ' + state.bank.slice(0, 10) : '参考库未加载'}
-          </span>
-        </header>
-        {warning && !detail && <div className="alert">{warning}</div>}
-        <div hidden={tab !== '检测'}>
-          <Workbench
-            entries={entries}
-            state={state}
-            lock={lock}
-            loading={loading}
-            refresh={refresh}
-            post={post}
-            mode={mode}
-            setMode={setMode}
-            showReport={setReport}
-          />
+    <main className={detail ? 'split' : ''}>
+      <header className="top">
+        <div>
+          <h1>{title}</h1>
+          <p>{subtitle}</p>
         </div>
-        {tab === '检测' ? null : monitoring ? (
-          <>
-            <section className="panel options">
-              <div className="flex modes">
-                <div className="seg">
-                  {modeInfo.map(({ id }) => (
-                    <button key={id} aria-pressed={mode === id} disabled={lock} onClick={() => setMode(id)}>
-                      {modes[id]}
-                    </button>
-                  ))}
-                </div>
-                <small>{modeInfo.find((m) => m.id === mode)?.info}</small>
-                <button
-                  className="push"
-                  disabled={lock}
-                  aria-expanded={settings}
-                  onClick={() => showSettings(!settings)}
-                >
-                  <SlidersHorizontal />
-                  检测设置
-                </button>
-              </div>
-              {settings && (
-                <section className="config flex">
-                  <label>
-                    首个有效数字或答案时限{' '}
-                    <input
-                      type="number"
-                      min={10}
-                      max={600}
-                      step={1}
-                      value={timeout || ''}
-                      onChange={(e) => setTime(+e.target.value)}
-                      disabled={lock}
-                    />{' '}
-                    秒
-                  </label>
-                  <label>
-                    推理档位{' '}
-                    <select value={effective} onChange={(e) => setEffort(e.target.value)} disabled={lock}>
-                      <option value="">模型默认</option>
-                      {levels.map((l) => (
-                        <option key={l}>{l}</option>
+        <div className="actions">
+          <div className="flex">
+            {busy ? (
+              <button onClick={() => post('cancel')}>停止检测</button>
+            ) : (
+              <>
+                {picked.length > 0 && (
+                  <button className="plain" onClick={() => setChosen([])}>
+                    取消选择
+                  </button>
+                )}
+                <AutoMenu
+                  auto={auto}
+                  count={autoCount}
+                  picks={picked.map((a) => a.id)}
+                  save={(next) => saveSettings({ auto: { ...auto, ...next } })}
+                />
+                <Menu label={name} name={'检测方式 ' + name} className="ways">
+                  {() => (
+                    <>
+                      {modes.map((m) => (
+                        <button
+                          key={m.id}
+                          className="way"
+                          aria-pressed={m.id === mode}
+                          onClick={() => setMode(m.id)}
+                        >
+                          <i />
+                          <b>{m.name}</b>
+                          <small>每个账号 {span(calls(m.id))} 次请求</small>
+                          <small>{m.info}</small>
+                        </button>
                       ))}
-                    </select>
-                  </label>
-                  <small>档位取所选模型的交集。连续 30 秒无进展会停止该样本。单次选择最多 50 个账号。</small>
-                </section>
-              )}
-            </section>
-            {needBank && !loading && (
-              <div className="alert flex">
-                指纹检测需要下载 Dubias 公共参考库，能力测验可独立运行。
-                <button className="push" disabled={lock} onClick={() => post('bank')}>
-                  下载参考库
+                      <div className="more">
+                        <div className="line">
+                          推理档位
+                          <Segments
+                            name="推理档位"
+                            value={levels.includes(effort) ? effort : ''}
+                            options={[{ id: '', name: '默认' }, ...levels.map((id) => ({ id, name: id }))]}
+                            onPick={setEffort}
+                          />
+                        </div>
+                        <label className="line">
+                          等待首个答案
+                          <span>
+                            <input
+                              type="number"
+                              min={10}
+                              max={600}
+                              value={timeout || ''}
+                              onChange={(e) => setTime(+e.target.value)}
+                            />{' '}
+                            秒
+                          </span>
+                        </label>
+                        <div className="line">
+                          指纹参考库
+                          <span className="dim">
+                            {state.bank ? '已就绪，' + state.bank.slice(0, 10) : '首次检测时自动下载'}
+                            {state.bank && (
+                              <button disabled={lock} onClick={() => post('bank/update')}>
+                                {pending === 'bank/update' ? '正在更新' : '更新'}
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </Menu>
+                <button className="primary" disabled={lock || !targets.length} onClick={() => start(targets)}>
+                  {pending === 'bank'
+                    ? '正在下载参考库'
+                    : needBank
+                      ? '下载参考库并检测'
+                      : picked.length
+                        ? `检测选中的 ${picked.length} 个`
+                        : '检测全部'}
                 </button>
-              </div>
+              </>
             )}
-            <section className="panel">
-              <div className="tools flex">
-                <h2>账号</h2>
-                <span className="count">{available.length} 个可用</span>
-                <select
-                  className="push"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  aria-label="筛选供应商"
-                >
-                  <option value="">全部供应商</option>
-                  {[...new Set(entries.map((a) => a.provider))].map((v) => (
-                    <option key={v}>{v}</option>
-                  ))}
-                </select>
-                <div className="search">
-                  <Search />
-                  <input
-                    value={query}
-                    placeholder="搜索账号或模型"
-                    onChange={(e) => setQuery(e.target.value)}
+          </div>
+          <small>
+            {busy
+              ? '停止后，已完成的结果会保留'
+              : targets.length > 0 &&
+                `${targets.length} 个账号共 ${span(calls(mode), targets.length)} 次请求，用各账号自己的额度`}
+          </small>
+        </div>
+      </header>
+      {warning && (
+        <div className="alert" role="alert">
+          {warning}
+          {!error && !state.issue && offline && (
+            <button
+              onClick={() => {
+                read.current = 0
+                void refresh()
+              }}
+            >
+              重试
+            </button>
+          )}
+        </div>
+      )}
+      <div className="body">
+        <div className="groups">
+          {accounts.length > 10 && (
+            <input
+              type="search"
+              placeholder="搜索账号、供应商或模型"
+              aria-label="搜索账号"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          )}
+          {groups.map((g) => (
+            <section key={g.provider} aria-label={g.name}>
+              <div className="head">
+                <h2>{g.name}</h2>
+                {g.models.length > 0 && (
+                  <ModelMenu
+                    models={g.models}
+                    value={g.model}
+                    other=""
+                    name={`${g.name} 检测模型 ${short(g.model)}`}
+                    disabled={lock}
+                    onPick={(id) => saveChoice({ group: { ...choice.group, [g.provider]: id } })}
                   />
-                </div>
-                <button aria-label="刷新账号" title="刷新账号" disabled={lock || loading} onClick={refresh}>
-                  <RefreshCw className={loading ? 'spin' : ''} />
-                </button>
+                )}
+                {g.ready.length > 1 && (
+                  <button
+                    className="plain push"
+                    disabled={busy}
+                    onClick={() => toggle(g.ready, !g.ready.every((id) => chosen.includes(id)))}
+                  >
+                    {g.ready.every((id) => chosen.includes(id)) ? '取消这一组' : '选这一组'}
+                  </button>
+                )}
               </div>
-              <div className="scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>
+              <div className="rows">
+                {g.rows.map((a) => {
+                  const on = usable(a)
+                  const runs = on ? runsOf(a) : []
+                  const r = runs.at(-1)
+                  const v = r && verdict(r)
+                  const now = current.get(a.id)
+                  const label = v?.label ?? (on ? '还没测' : a.enabled ? '没有可测的模型' : '未启用')
+                  const id = model.get(a.id)?.id
+                  return (
+                    <div key={a.id} className={'row' + (a.id === open ? ' open' : '')}>
+                      <label>
                         <input
                           type="checkbox"
-                          aria-label="全选可见账号"
-                          disabled={lock || !available.length}
-                          checked={all}
-                          onChange={() =>
-                            toggle(
-                              available.map((a) => a.id),
-                              !all,
-                            )
-                          }
+                          aria-label={'选择 ' + a.name}
+                          disabled={busy || !on}
+                          checked={chosen.includes(a.id)}
+                          onChange={(e) => toggle([a.id], e.target.checked)}
                         />
-                      </th>
-                      <th>账号 / 供应商</th>
-                      <th>检测模型</th>
-                      <th>最近结果</th>
-                      <th>首段文本</th>
-                      <th />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {visible.map((a) => {
-                      const r = combined.find((x) => x.account === a.id && x.model.id === models[a.id])
-                      const checked = chosen.includes(a.id)
-                      return (
-                        <tr key={a.id} className={checked ? 'checked' : ''}>
-                          <td>
-                            <input
-                              type="checkbox"
-                              id={'account-' + a.id}
-                              aria-label={a.name}
-                              disabled={lock || !a.enabled || !a.models.length}
-                              checked={checked}
-                              onChange={() => toggle([a.id], !checked)}
-                            />
-                          </td>
-                          <td>
-                            <label className="alias" htmlFor={'account-' + a.id}>
-                              <b title={a.name}>{a.name}</b>
-                              <small>{a.provider}</small>
-                            </label>
-                          </td>
-                          <td>
-                            <select
-                              aria-label={'检测模型 ' + a.name}
-                              disabled={lock || !a.enabled}
-                              value={models[a.id]}
-                              onChange={(e) => setModels({ ...models, [a.id]: e.target.value })}
-                            >
-                              {a.models.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {short(m.id)}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td>
-                            {!a.enabled ? (
-                              <small>未启用</small>
-                            ) : !a.models.length ? (
-                              <small>无可用模型</small>
-                            ) : r ? (
-                              <button className="plain" onClick={() => setReport(r.id)}>
-                                <Result r={r} />
-                              </button>
-                            ) : (
-                              <Badge />
-                            )}
-                          </td>
-                          <td className="dim">{r ? seconds(avg(r)) : '—'}</td>
-                          <td>
-                            {r && (
-                              <button className="plain" aria-label="查看报告" onClick={() => setReport(r.id)}>
-                                <ChevronRight />
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              {!visible.length && (
-                <div className="empty">
-                  {loading
-                    ? '正在读取 Magpie 账号…'
-                    : entries.length
-                      ? '没有符合条件的账号'
-                      : '暂无账号，请检查 Magpie 连接。'}
-                </div>
-              )}
-            </section>
-            <div className="foot flex">
-              {state.busy ? (
-                <>
-                  <LoaderCircle className="spin" />
-                  <b>
-                    已完成 {done} / {state.active.length} 个账号
-                  </b>
-                  <button
-                    className="plain"
-                    onClick={() => setReport(state.active.find((x) => !x.ended)?.id || '')}
-                  >
-                    查看进度
-                    <ArrowUpRight />
-                  </button>
-                </>
-              ) : (
-                <>
-                  <span>
-                    已选 <b>{chosen.length}</b> 个账号
-                  </span>
-                  <span className="dim">预计 {calls} 次请求</span>
-                  {chosen.length > 0 && (
-                    <button className="plain" onClick={() => setChosen([])}>
-                      清空
-                    </button>
-                  )}
-                </>
-              )}
-              {state.busy ? (
-                <button className="push" onClick={() => post('cancel')}>
-                  <Square />
-                  取消检测
-                </button>
-              ) : (
-                <button
-                  className="primary push"
-                  disabled={
-                    pending ||
-                    loading ||
-                    !chosen.length ||
-                    needBank ||
-                    chosen.length > 50 ||
-                    timeout < 10 ||
-                    timeout > 600
-                  }
-                  onClick={() => post('start', { targets, mode, timeout, effort: effective })}
-                >
-                  开始检测
-                </button>
-              )}
-            </div>
-            <div className="note">
-              <ShieldCheck />
-              按账号定向请求，消耗对应额度。结果由本机分析，不改变日常路由。
-            </div>
-          </>
-        ) : (
-          <>
-            <p className="hint">仅保存在本机，显示最近 60 份账号报告。</p>
-            <section className="panel">
-              {!state.history.length ? (
-                <div className="empty">
-                  <History />
-                  <h2>还没有检测记录</h2>
-                  <p>完成检测后，可在这里查看每个账号的报告。</p>
-                  <button onClick={() => setTab('检测')}>去检测</button>
-                </div>
-              ) : (
-                state.history.map((r) => (
-                  <button className="history" key={r.id} onClick={() => setReport(r.id)}>
-                    <div>
-                      <b>{accountName(r)}</b>
-                      <small>
-                        {r.model.id} · {modes[r.mode]}
-                      </small>
+                      </label>
+                      <button
+                        aria-label={`${a.name}，${label}，查看报告`}
+                        aria-expanded={a.id === open}
+                        onClick={() => setOpen(a.id === open ? '' : a.id)}
+                      >
+                        <span className="who">
+                          {a.name}
+                          {id && id !== g.model && <small>单独用 {short(id)}</small>}
+                        </span>
+                        {busy && now && going(now) ? (
+                          <span className="step">
+                            <Bars r={now} />
+                            {now.attempts ? '检测中' : '排队中'}
+                          </span>
+                        ) : (
+                          <span className="say">
+                            <b className={v?.kind}>{label}</b>
+                            {v?.why && <span>{v.why}</span>}
+                          </span>
+                        )}
+                        <Trend runs={runs} />
+                        <small className="at">{r && !(busy && now && going(now)) && when(r.started)}</small>
+                      </button>
                     </div>
-                    <small className="push">{stamp(r.started)}</small>
-                    <Result r={r} />
-                    <ChevronRight />
-                  </button>
-                ))
-              )}
+                  )
+                })}
+              </div>
             </section>
-          </>
+          ))}
+          {ready && search && !groups.length && <p className="dim">没有匹配的账号。</p>}
+        </div>
+        {detail && (
+          <Detail
+            key={detail.id}
+            name={detail.name}
+            usable={usable(detail)}
+            model={model.get(detail.id)?.id ?? ''}
+            models={detail.models.map((m) => m.id)}
+            runs={usable(detail) ? runsOf(detail) : []}
+            active={busy ? current.get(detail.id) : undefined}
+            peers={[...state.active, ...saved].filter(
+              (r, i, all) => r.account !== detail.id && all.findIndex((x) => x.id === r.id) === i,
+            )}
+            lock={lock}
+            bank={state.bank}
+            onModel={(id) => {
+              const own = { ...choice.own }
+              if (id === groupModel(detail.provider, accounts, choice)) delete own[detail.id]
+              else own[detail.id] = id
+              void saveChoice({ own })
+            }}
+            onAgain={() => start([detail])}
+            onRetry={(id) => post('retry', { id })}
+            onClose={() => setOpen('')}
+          />
         )}
-      </main>
-      {detail && (
-        <Detail
-          r={{ ...detail, name: accountName(detail) }}
-          old={old}
-          close={() => setReport('')}
-          retry={!lock ? (index) => post('start', { retry: { id: detail.id, index } }) : undefined}
-        />
-      )}
-      {detail && warning && (
-        <button className="toast" onClick={() => setError('')}>
-          {warning}
-          <X />
-        </button>
-      )}
-    </>
+      </div>
+    </main>
   )
 }
 createRoot(document.getElementById('root')!).render(<App />)

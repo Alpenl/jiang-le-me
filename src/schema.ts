@@ -1,13 +1,32 @@
-export type Mode = 'both' | 'fingerprint' | 'ability'
+export type Mode = 'both' | 'lite' | 'fingerprint' | 'ability'
 export type Model = {
   id: string
   title?: string
   api: 'responses' | 'chat_completions' | 'messages'
   efforts: string[]
 }
-export type Account = { id: string; name: string; provider: string; enabled: boolean; models: Model[] }
+export type Account = {
+  id: string
+  name: string
+  provider: string
+  providerName: string
+  enabled: boolean
+  models: Model[]
+}
 export type Target = { account: string; model: string }
-export type Question = { name: string; key: string; prompt: string; answer: string }
+export type Step = { text: string; calc: string; value: string }
+/** `prompt` is what the model sees. `ask`, `code` and `items` are the same question laid out for people. */
+export type Question = {
+  name: string
+  key: string
+  prompt: string
+  answer: string
+  ask?: string
+  code?: string
+  items?: number[]
+  steps?: Step[]
+}
+export type Grade = { name: string; expected: string; actual: string; pass: boolean }
 export type Task = {
   kind: 'fingerprint' | 'ability'
   prompt: string
@@ -24,15 +43,19 @@ export type Task = {
   model?: string
   route?: 'confirmed' | 'mismatch' | 'unknown'
   tokens?: number
-  grades?: { name: string; expected: string; actual: string; pass: boolean }[]
+  grades?: Grade[]
 }
+export type Candidate = { name: string; score: number; probability?: number | null; family?: string }
 export type Ranking = {
   used: number
   decision: string
   top: string
+  /** Whether the reference bank holds the declared model. */
+  known?: boolean
   probability: number | null
-  candidates: { name: string; score: number }[]
-  status: 'match' | 'different' | 'partial' | 'unknown'
+  candidates: Candidate[]
+  /** `quick`: the only sample of an economy run already points at the declared model, uncalibrated. */
+  status: 'match' | 'quick' | 'different' | 'partial' | 'unknown'
 }
 export type Report = {
   id: string
@@ -43,6 +66,7 @@ export type Report = {
   mode: Mode
   effort: string
   timeout: number
+  auto?: boolean
   started: number
   ended?: number
   bank?: string
@@ -51,20 +75,87 @@ export type Report = {
   scoreError?: string
   attempts: number
 }
-export type Snapshot = { busy: boolean; active: Report[]; history: Report[]; bank: string; issue?: string }
+export type Auto = {
+  on: boolean
+  hours: number
+  /** Empty means every enabled account. */
+  accounts: string[]
+  mode: 'lite' | 'both'
+  notify: boolean
+}
+/** Which model to test: per provider, with per-account exceptions. */
+export type Choice = { group: Record<string, string>; own: Record<string, string> }
+export type Settings = { auto: Auto; choice: Choice }
+export type Snapshot = {
+  busy: boolean
+  active: Report[]
+  /** Changes whenever `history` does. A client that already holds this revision gets no history. */
+  rev: string
+  history?: Report[]
+  bank: string
+  settings: Settings
+  next?: number
+  issue?: string
+}
+
+export const defaults: Settings = {
+  auto: { on: false, hours: 12, accounts: [], mode: 'lite', notify: true },
+  choice: { group: {}, own: {} },
+}
+/** Providers write `claude-opus-4-6` or add a release date where the reference bank has `claude-opus-4.6`. */
+export const normalize = (id: string) =>
+  id
+    .split('/')
+    .pop()!
+    .trim()
+    .toLowerCase()
+    .replace(/-(20\d{6}|20\d\d-\d\d-\d\d)$/, '')
+    .replace(/(\d)-(?=\d)/g, '$1.')
+export const usable = (a: Account) => a.enabled && a.models.length > 0
+/** The provider's current model: the saved one, else the first model of its first usable account. */
+export function groupModel(provider: string, list: Account[], choice: Choice) {
+  const mine = list.filter((a) => a.provider === provider && usable(a))
+  const saved = choice.group[provider]
+  return mine.some((a) => a.models.some((m) => m.id === saved)) ? saved : (mine[0]?.models[0].id ?? '')
+}
+export function modelOf(a: Account, list: Account[], choice: Choice) {
+  const has = (id?: string) => a.models.find((m) => m.id === id)
+  return has(choice.own[a.id]) ?? has(groupModel(a.provider, list, choice)) ?? a.models[0]
+}
+
 export const complete = (r: Report) => r.tasks.filter((t) => t.status === 'done').length
 export const ability = (r: Report) => r.tasks.find((t) => t.kind === 'ability')?.grades
-export const countCalls = (m: Mode) => (m === 'both' ? 4 : m === 'ability' ? 1 : 3)
-export function status(r?: Report) {
-  if (!r) return '未检测'
-  if (!r.ended) return r.tasks.some((t) => t.status === 'running') ? '检测中' : '等待中'
-  if (r.tasks.some((t) => t.route === 'mismatch')) return '路由异常'
-  if (r.tasks.some((t) => t.status === 'cancelled')) return '已取消'
-  if (!complete(r)) return '请求失败'
-  if (complete(r) < r.tasks.length) return '部分完成'
-  if (r.scoreError) return '评分异常'
-  if (r.rank?.status === 'different') return '指纹偏离'
-  if (ability(r)?.some((g) => !g.pass)) return '有错题'
-  if (r.rank && r.rank.status !== 'match') return '待复核'
-  return '通过'
+export const failed = (r: Report) => r.tasks.filter((t) => t.status === 'error' || t.status === 'cancelled')
+/** Fewest and most requests one account can take. */
+export const calls = (m: Mode): [number, number] =>
+  ({ both: [4, 4], lite: [2, 4], fingerprint: [3, 3], ability: [1, 1] })[m] as [number, number]
+
+export type Verdict = { kind: 'ok' | 'drop' | 'unsure' | 'fail'; label: string; why: string }
+export function verdict(r: Report): Verdict {
+  const rank = r.rank
+  const wrong = ability(r)?.filter((g) => !g.pass).length ?? 0
+  const missed = wrong ? '答错 ' + wrong + ' 题' : ''
+  // Three calibrated samples settle the fingerprint, whatever happened to the quiz request.
+  if (rank?.status === 'different') return { kind: 'drop', label: '疑似降了', why: '更像 ' + rank.top }
+  const lost = failed(r)
+  const fail = (why: string): Verdict => ({ kind: 'fail', label: '没测成', why })
+  if (lost.some((t) => t.route === 'mismatch')) return fail('应答的不是这个账号')
+  if (lost.some((t) => t.status === 'cancelled')) return fail('中途停止')
+  if (lost.length) {
+    if (lost.length === r.tasks.length) return fail(lost[0].error || '请求失败')
+    const prints = lost.filter((t) => t.kind === 'fingerprint').length
+    return fail(prints ? prints + ' 份指纹没测成' : '智商题没答完')
+  }
+  if (r.scoreError) return fail(r.scoreError)
+  if (!rank) {
+    if (r.mode !== 'ability') return fail('没有指纹结果')
+    return missed
+      ? { kind: 'unsure', label: '拿不准', why: missed }
+      : { kind: 'ok', label: '答题正常', why: '没有比对指纹' }
+  }
+  const matched = rank.status === 'match' || rank.status === 'quick'
+  const doubt = matched ? '指纹一致' : rank.known === false ? '参考库里没有这个模型' : '指纹证据不够'
+  if (!matched || missed)
+    return { kind: 'unsure', label: '拿不准', why: [doubt, missed].filter(Boolean).join('，') }
+  return { kind: 'ok', label: '没降', why: '' }
 }

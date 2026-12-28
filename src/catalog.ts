@@ -39,6 +39,7 @@ export function catalog(data: any[]): Entry[] {
     entries.set(id, {
       id,
       provider: a.provider,
+      providerName: String(a.providerName || a.provider),
       name,
       displayName,
       enabled: a.on === true,

@@ -61,11 +61,15 @@ export function serve(port: number, directory = accounts, engine?: Engine) {
       if (req.headers.get('x-jlm') !== nonce) return json({ error: '页面已过期，请刷新' }, 403)
       try {
         if (req.method === 'GET' && path === '/accounts') return json((await directory()).map(publicAccount))
-        if (req.method === 'GET' && path === '/state') return json(service.snapshot())
+        if (req.method === 'GET' && path === '/state')
+          return json(service.snapshot(url.searchParams.get('rev')))
         if (req.method === 'POST') {
           if (path === '/start') await service.start(await req.json())
+          else if (path === '/retry') await service.retry(String((await req.json()).id))
+          else if (path === '/settings') service.configure(await req.json())
           else if (path === '/cancel') service.cancel()
           else if (path === '/bank') await service.load(true)
+          else if (path === '/bank/update') await service.update()
           else return json({}, 404)
           return json(service.snapshot())
         }
@@ -76,15 +80,18 @@ export function serve(port: number, directory = accounts, engine?: Engine) {
     },
   })
   try {
-    service = engine ?? new Engine(join(base, 'runs.sqlite'))
+    service =
+      engine ?? new Engine(join(base, 'runs.sqlite'), directory, undefined, undefined, join(base, 'bank.bin'))
   } catch (e) {
     listener.stop(true)
     throw e
   }
   void service.load()
+  const clock = setInterval(() => void service.tick(), 60_000)
   return {
     port: listener.port,
     stop() {
+      clearInterval(clock)
       listener.stop(true)
       service.close()
     },

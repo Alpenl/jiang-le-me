@@ -1,10 +1,14 @@
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { serve } from '../src/server'
 import { expect, test } from 'bun:test'
 import { questions, grade, questionPrompt } from '../src/quiz'
 import { Engine, score } from '../src/engine'
 import { catalog, publicAccount } from '../src/catalog'
 import { parsePayload, sample, routeStatus } from '../src/stream'
-import { status, type Report, type Task } from '../src/schema'
+import { command } from '../src/notify'
+import { defaults, modelOf, normalize, verdict, type Auto, type Report, type Task } from '../src/schema'
 import type { Detector } from 'lmfpd-sdk'
 
 const list = catalog(
@@ -65,7 +69,7 @@ test('two enabled accounts see the same quiz with separate pins and reports', as
   expect(seen).toEqual(['demo/one', 'demo/two'])
   expect(new Set(prompts).size).toBe(1)
   expect(JSON.stringify(e.snapshot().history)).not.toContain('@example.com')
-  expect(e.snapshot().history.map(status)).toEqual(['通过', '通过'])
+  expect(e.snapshot().history!.map((r) => verdict(r).label)).toEqual(['答题正常', '答题正常'])
   await expect(e.start({ ...input, targets })).rejects.toThrow('账号')
   await expect(e.start({ ...input, targets: [targets[0], targets[0]] })).rejects.toThrow()
   expect(seen).toHaveLength(2)
@@ -84,14 +88,14 @@ test('a failed request can only be retried on its original account', async () =>
   )
   await e.start({ ...input, targets: [targets[0]] })
   await wait(e)
-  const r = e.snapshot().history[0]
-  expect(status(r)).toBe('请求失败')
-  const retry = { id: r.id, index: 0 }
-  await e.start({ ...input, retry })
+  const r = e.snapshot().history![0]
+  expect(verdict(r)).toEqual({ kind: 'fail', label: '没测成', why: 'HTTP 429' })
+  await e.retry(r.id)
   await wait(e)
   expect(e.snapshot().history).toHaveLength(1)
-  expect(status(e.snapshot().history[0])).toBe('通过')
-  await expect(e.start({ ...input, retry })).rejects.toThrow()
+  expect(verdict(e.snapshot().history![0]).kind).toBe('ok')
+  await expect(e.retry(r.id)).rejects.toThrow('没有需要补测')
+  await expect(e.retry('missing')).rejects.toThrow('找不到')
   e.close()
 })
 test('cancellation skips queued accounts', async () => {
@@ -223,4 +227,183 @@ test('host restarts invalidate old pages and reject stale requests before dispat
   } finally {
     next.stop()
   }
+})
+
+test('solution steps lead to the answer and never reach the model', () => {
+  for (let i = 0; i < 200; i++) {
+    const q = questions()
+    for (const x of q) {
+      expect(x.steps!.at(-1)!.value).toBe(x.answer || '空字符串')
+      for (const s of x.steps!)
+        if (x.key === 'logic' || x.key === 'code' || x.key === 'math')
+          expect(String(new Function('return ' + s.calc.replace('−', '-').replaceAll('×', '*'))())).toBe(
+            s.value,
+          )
+    }
+    expect(String(new Function(q[1].code + ' return x')())).toBe(q[1].answer)
+    const sent = questionPrompt(q)
+    for (const s of q.flatMap((x) => x.steps!)) expect(sent).not.toContain(s.text)
+  }
+})
+
+/** Replaces the reference bank: replies starting with 9 look like another model. */
+const bank = (known = true) => ({
+  builtAt: 'bank-1',
+  analyze: (outputs: { text: string }[]) => {
+    const used = outputs.filter((o) => o.text).length
+    const top = outputs[0].text.startsWith('9') ? 'other' : known ? 'm' : 'stranger'
+    const names = known ? [top, top === 'm' ? 'other' : 'm'] : [top, 'other']
+    return {
+      decision: used === 3 ? 'scored' : 'partial',
+      used_outputs: used,
+      results: names.map((model, i) => ({ model, family: 'f', score: 2 - i, probability: i ? 0.05 : 0.95 })),
+      prediction: top,
+      probability_status: used === 3 ? 'reference_calibrated' : 'unavailable',
+      probability: used === 3 ? 0.95 : null,
+    }
+  },
+})
+function rig(reply: (pin: string, t: Task) => string, known = true) {
+  const alerts: string[] = []
+  const engine = new Engine(
+    ':memory:',
+    async () => list,
+    async (_, t, pin) => {
+      t.text = t.kind === 'ability' ? correct(t) : reply(pin, t)
+    },
+    async (title, body) => {
+      alerts.push(title + '|' + body)
+    },
+  )
+  ;(engine as unknown as { detector: unknown }).detector = bank(known)
+  return { engine, alerts }
+}
+const lite = { ...input, mode: 'lite' as const, targets: [targets[0]] }
+
+test('economy mode stops after one matching sample and escalates otherwise', async () => {
+  const good = rig(() => '1')
+  await good.engine.start(lite)
+  await wait(good.engine)
+  const [a] = good.engine.snapshot().history!
+  expect([a.attempts, a.rank?.status, a.rank?.probability, verdict(a).label]).toEqual([
+    2,
+    'quick',
+    null,
+    '没降',
+  ])
+  good.engine.close()
+
+  const bad = rig(() => '9')
+  await bad.engine.start(lite)
+  await wait(bad.engine)
+  const [b] = bad.engine.snapshot().history!
+  expect([b.attempts, b.tasks.length, b.rank?.status]).toEqual([4, 4, 'different'])
+  expect(verdict(b)).toEqual({ kind: 'drop', label: '疑似降了', why: '更像 other' })
+  bad.engine.close()
+
+  // More samples cannot settle a model the bank does not hold.
+  const odd = rig(() => '1', false)
+  await odd.engine.start(lite)
+  await wait(odd.engine)
+  const [c] = odd.engine.snapshot().history!
+  expect([c.attempts, verdict(c).label, verdict(c).why]).toEqual([2, '拿不准', '参考库里没有这个模型'])
+  odd.engine.close()
+})
+
+const hour = 3_600_000
+const schedule = (auto: Partial<Auto>) => ({ ...defaults, auto: { ...defaults.auto, on: true, ...auto } })
+test('the schedule runs when due and reports only a new drop', async () => {
+  let reply = '1'
+  const { engine, alerts } = rig((pin) => (pin === 'demo/one' ? reply : '1'))
+  const run = async (at: number) => {
+    await engine.tick(at)
+    await wait(engine)
+  }
+  engine.configure(schedule({ hours: 6 }), 0)
+  await run(5 * hour)
+  expect(engine.snapshot().history).toHaveLength(0)
+  await run(6 * hour)
+  // The disabled account is left out.
+  expect(engine.snapshot().history).toHaveLength(2)
+  expect(engine.snapshot().history!.every((r) => r.auto)).toBeTrue()
+  expect(engine.snapshot().next).toBe(12 * hour)
+  expect(alerts).toHaveLength(0)
+  reply = '9'
+  await run(12 * hour)
+  expect(alerts).toEqual(['1 个账号疑似降了|one@example.com。打开「降了么」查看报告。'])
+  await run(18 * hour)
+  expect(alerts).toHaveLength(1)
+  reply = '1'
+  await run(24 * hour)
+  reply = '9'
+  engine.configure(schedule({ hours: 6, notify: false }))
+  await run(30 * hour)
+  expect(alerts).toHaveLength(1)
+  engine.configure({ ...defaults })
+  expect(engine.snapshot().next).toBeUndefined()
+  engine.close()
+})
+test('a schedule that cannot start explains itself and tries again', async () => {
+  const engine = new Engine(':memory:', async () => {
+    throw Error('账号目录不可用')
+  })
+  engine.configure(schedule({}), 0)
+  await engine.tick(12 * hour)
+  expect(engine.busy).toBeFalse()
+  expect(engine.snapshot().issue).toContain('账号目录不可用')
+  expect(engine.snapshot().next).toBeLessThan(13 * hour)
+  engine.close()
+})
+test('settings survive a restart and invalid ones are refused', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'jlm-')), 'runs.sqlite')
+  const first = new Engine(path, async () => list)
+  const wanted = {
+    ...schedule({ hours: 24, accounts: [list[0].id] }),
+    choice: { group: { demo: 'demo/m' }, own: {} },
+  }
+  first.configure(wanted, 0)
+  for (const auto of [{ hours: 1 }, { mode: 'ability' }, { accounts: [1] }, { on: 'yes' }])
+    expect(() => first.configure({ ...wanted, auto: { ...wanted.auto, ...auto } })).toThrow('设置')
+  first.close()
+  const second = new Engine(path, async () => list)
+  expect(second.snapshot().settings).toEqual(wanted)
+  expect(second.snapshot().next).toBe(24 * hour)
+  second.close()
+})
+test('history is sent once per revision and keeps eight runs per account and model', async () => {
+  const { engine } = rig(() => '1')
+  for (let i = 0; i < 10; i++) {
+    await engine.start({ ...input, targets: [targets[0]] })
+    await wait(engine)
+  }
+  const full = engine.snapshot()
+  expect(full.history).toHaveLength(8)
+  expect(engine.snapshot(full.rev).history).toBeUndefined()
+  await engine.start({ ...input, targets: [targets[1]] })
+  await wait(engine)
+  expect(engine.snapshot(full.rev).history).toHaveLength(9)
+  engine.close()
+})
+test('an account keeps its own model, then follows the group, then its first model', () => {
+  const model = (id: string) => ({ id, api: 'responses' as const, efforts: [] })
+  const make = (id: string, ids: string[]) => ({ ...publicAccount(list[0]), id, models: ids.map(model) })
+  const all = [make('a', ['x', 'y']), make('b', ['x', 'y']), make('c', ['z'])]
+  const choice = { group: { demo: 'y' }, own: { b: 'x' } }
+  expect(all.map((a) => modelOf(a, all, choice).id)).toEqual(['y', 'x', 'z'])
+  expect(modelOf(all[1], all, { group: {}, own: { b: 'gone' } }).id).toBe('x')
+})
+test('notification text is passed as data on every platform', () => {
+  const evil = '"; do shell script "x" <b>'
+  for (const os of ['darwin', 'linux', 'win32'] as const) {
+    const args = command('标题', evil, os)
+    expect(args.filter((x) => x.includes('do shell script') && x !== evil)).toEqual(
+      os === 'linux' ? ['"; do shell script "x" &lt;b&gt;'] : [],
+    )
+  }
+})
+test('provider spellings of one model match the reference bank', () => {
+  for (const id of ['kiro-2/claude-opus-4-6', 'claude-opus-4.6', 'Claude-Opus-4-6-20260205'])
+    expect(normalize(id)).toBe('claude-opus-4.6')
+  expect(normalize('a/gpt-5.4-mini-2026-03-17')).toBe('gpt-5.4-mini')
+  expect(normalize('claude-opus-5')).not.toBe(normalize('claude-opus-4-5'))
 })
