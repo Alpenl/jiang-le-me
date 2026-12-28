@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
-import { ability, failed, normalize, verdict, type Report, type Task } from '../src/schema'
+import { ability, failed, sameModel, verdict, type Report, type Task } from '../src/schema'
 import { Bar, explain, fraction, Glyph, going, Mark, ModelMenu, part, seconds, short, when } from './parts'
 
 const percent = (n: number) => (n < 0.01 ? '<1%' : n > 0.99 ? '>99%' : Math.round(n * 100) + '%')
@@ -86,7 +86,7 @@ function History({ runs, at, onPick }: { runs: Report[]; at: number; onPick: (i:
 
 function Candidates({ r }: { r: Report }) {
   const rank = r.rank!
-  const same = (name: string) => normalize(name) === normalize(r.model.id)
+  const same = (name: string) => sameModel(name, r.model.id)
   const family = rank.candidates.find((c) => same(c.name))?.family
   const calibrated = rank.candidates.every((c) => c.probability != null)
   const best = rank.candidates[0]?.score || 1
@@ -102,7 +102,7 @@ function Candidates({ r }: { r: Report }) {
             <div key={c.name}>
               <span>
                 <span className={i ? '' : 'strong'}>{c.name}</span>
-                <small>{same(c.name) ? '声明的' : family && c.family === family ? '同系列' : ''}</small>
+                <small>{same(c.name) ? (c.name === short(r.model.id) ? '声明的' : '同一模型') : family && c.family === family ? '同系列' : ''}</small>
                 <small>{calibrated ? percent(c.probability!) : c.score.toFixed(2)}</small>
               </span>
               <Bar value={calibrated ? c.probability! : c.score / best} tone={i ? 'plain' : tone} />
@@ -152,6 +152,7 @@ function Quiz({ r, peers }: { r: Report; peers: Report[] }) {
   const g = grades[at]
   const steps = q.steps ?? []
   const same = peers.flatMap((p) => {
+    if (p.id === r.id) return []
     const t = p.tasks.find((x) => x.kind === 'ability')
     return t?.prompt === task.prompt && t.grades ? [t.grades[at].pass] : []
   })
@@ -207,8 +208,8 @@ function Quiz({ r, peers }: { r: Report; peers: Report[] }) {
         )}
         {same.length > 0 && (
           <p className="note">
-            同一道题，其他 {same.length} 个账号
-            {right === same.length ? '都答对了' : right ? `里有 ${right} 个答对` : '也都答错了'}。
+            同一道题，同批其他 {same.length} 项检测
+            {right === same.length ? '都答对了' : right ? `里有 ${right} 项答对` : '都答错了'}。
           </p>
         )}
       </div>

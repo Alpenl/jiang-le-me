@@ -5,8 +5,10 @@ import { rename, rm } from 'node:fs/promises'
 import { generateChallenges, loadDetector, type Detector } from 'lmfpd-sdk'
 import {
   defaults,
-  modelOf,
-  normalize,
+  modelsOf,
+  MOST,
+  PARALLEL,
+  sameModel,
   usable,
   verdict,
   type Mode,
@@ -23,7 +25,7 @@ import { notify } from './notify'
 import { fetchBank } from './bank'
 
 type Job = { report: Report; entry: Entry; spare: Task[] }
-export type Start = { targets: Target[]; mode: Mode; timeout: number; effort: string }
+export type Start = { targets: Target[]; mode: Mode; timeout: number; effort: string; parallel: number }
 const SHOWN = 8,
   KEPT = 60,
   LIMIT = 200,
@@ -35,24 +37,31 @@ export function score(report: Report, detector: Detector) {
   const result = detector.analyze(
     fp.map((t) => ({ text: t.status === 'done' ? t.text : '', expected_count: t.expected })),
   )
-  const declared = normalize(report.model.id)
+  const declared = (name: string) => sameModel(name, report.model.id)
   // Without a ranking there is no telling whether the bank holds the model.
   const known = result.results.length
-    ? result.results.some((x) => normalize(x.model) === declared)
+    ? result.results.some((x) => declared(x.model))
     : undefined
+  const top = result.prediction || ''
+  const same = declared(top)
+  // The bank can hold several releases of one model, which share its probability between them.
   const probability =
     result.probability_status === 'reference_calibrated' && result.used_outputs === 3
-      ? result.probability
+      ? Math.min(
+          1,
+          result.results
+            .filter((x) => (same ? declared(x.model) : sameModel(x.model, top) && !declared(x.model)))
+            .reduce((sum, x) => sum + (x.probability ?? 0), 0),
+        )
       : null
   const comparable = known && result.decision === 'scored' && probability !== null && probability >= 0.8
-  const same = normalize(result.prediction || '') === declared
   const quick = report.mode === 'lite' && fp.length === 1 && known && same
   // The declared model stays visible even when it ranks below the first few.
-  const shown = result.results.filter((r, i) => i < 3 || normalize(r.model) === declared)
+  const shown = result.results.filter((r, i) => i < 3 || declared(r.model))
   report.rank = {
     used: result.used_outputs,
     decision: result.decision,
-    top: result.prediction || '',
+    top,
     known,
     probability,
     candidates: shown.map((r) => ({
@@ -113,11 +122,16 @@ function plan(mode: Mode): { tasks: Task[]; spare: Task[] } {
 
 export function parseSettings(value: any): Settings {
   const bad = () => Error('设置内容无效')
-  const map = (v: any): Record<string, string> => {
+  const map = (v: any): Record<string, string[]> => {
     if (!v || typeof v !== 'object' || Array.isArray(v)) throw bad()
-    const rows = Object.entries(v)
-    if (rows.length > 500 || rows.some(([, x]) => typeof x !== 'string')) throw bad()
-    return Object.fromEntries(rows) as Record<string, string>
+    // Earlier releases stored one model name instead of a list.
+    const rows = Object.entries(v).map(([k, x]) => [k, typeof x === 'string' ? [x] : x] as const)
+    if (
+      rows.length > 500 ||
+      rows.some(([, x]) => !Array.isArray(x) || x.length > LIMIT || x.some((id) => typeof id !== 'string'))
+    )
+      throw bad()
+    return Object.fromEntries(rows) as Record<string, string[]>
   }
   const a = value?.auto
   if (
@@ -204,7 +218,12 @@ export class Engine {
          ) WHERE n<=${SHOWN} ORDER BY stamp DESC`,
       )
       .all(account ?? null, model ?? null) as { body: string }[]
-    return rows.map((r) => JSON.parse(r.body))
+    return rows.map((row) => {
+      const r: Report = JSON.parse(row.body)
+      // Earlier releases took a dated name of the declared model for another model.
+      if (r.rank?.status === 'different' && sameModel(r.rank.top, r.model.id)) r.rank.status = 'match'
+      return r
+    })
   }
   snapshot(rev?: string | null): Snapshot {
     const now = this.epoch + ':' + this.saved
@@ -244,8 +263,14 @@ export class Engine {
           (a) => usable(a) && (!auto.accounts.length || auto.accounts.includes(a.id)),
         )
         if (!chosen.length) throw Error('没有可用的账号')
-        const targets = chosen.map((a) => ({ account: a.id, model: modelOf(a, list, choice).id }))
-        return this.jobs({ targets, mode: auto.mode, timeout: 120, effort: '' }, list, true)
+        const targets = chosen.flatMap((a) =>
+          modelsOf(a, list, choice).map((m) => ({ account: a.id, model: m.id })),
+        )
+        return this.jobs(
+          { targets, mode: auto.mode, timeout: 120, effort: '', parallel: PARALLEL },
+          list,
+          true,
+        )
       })
       this.next = now + auto.hours * 3_600_000
       this.autoIssue = undefined
@@ -256,7 +281,7 @@ export class Engine {
     this.persist()
   }
   async start(input: Start) {
-    await this.begin((list) => this.jobs(input, list))
+    await this.begin((list) => this.jobs(input, list), input.parallel)
   }
   /** Sends the failed requests of one report again, on the same account with the same questions. */
   async retry(id: string) {
@@ -277,15 +302,17 @@ export class Engine {
       return [{ report, entry, spare: report.mode === 'lite' && single ? fingerprints(2) : [] }]
     })
   }
-  private jobs({ targets, mode, timeout, effort }: Start, list: Entry[], auto = false): Job[] {
+  private jobs({ targets, mode, timeout, effort, parallel }: Start, list: Entry[], auto = false): Job[] {
     if (
       !['both', 'lite', 'fingerprint', 'ability'].includes(mode) ||
       !Array.isArray(targets) ||
       !targets.length ||
       targets.length > LIMIT ||
-      new Set(targets.map((t) => t.account)).size !== targets.length
+      new Set(targets.map((t) => JSON.stringify([t.account, t.model]))).size !== targets.length
     )
-      throw Error('请选择 1 至 ' + LIMIT + ' 个不同账号')
+      throw Error('请选择 1 至 ' + LIMIT + ' 项不重复的检测')
+    if (!Number.isInteger(parallel) || parallel < 1 || parallel > MOST)
+      throw Error('同时检测的账号数为 1 至 ' + MOST)
     if (!Number.isInteger(timeout) || timeout < 10 || timeout > 600) throw Error('超时范围为 10 至 600 秒')
     if (mode !== 'ability' && !this.detector) throw Error('请先下载指纹参考库')
     const { tasks, spare } = plan(mode)
@@ -316,7 +343,7 @@ export class Engine {
       }
     })
   }
-  private async begin(make: (list: Entry[]) => Job[] | Promise<Job[]>) {
+  private async begin(make: (list: Entry[]) => Job[] | Promise<Job[]>, parallel = PARALLEL) {
     if (this.busy) throw Error('已有任务进行中')
     this.preparing = true
     try {
@@ -324,7 +351,7 @@ export class Engine {
       this.current = jobs.map((j) => j.report)
       this.issue = undefined
       const controller = (this.controller = new AbortController())
-      void this.execute(jobs, controller.signal)
+      void this.execute(jobs, parallel, controller.signal)
         .catch(() => {
           this.issue = '本机历史保存失败，请检查存储权限'
         })
@@ -335,39 +362,49 @@ export class Engine {
       this.preparing = false
     }
   }
-  private async execute(jobs: Job[], signal: AbortSignal) {
-    const dropped: string[] = []
-    for (const { entry, report: r, spare } of jobs) {
-      if (!r.attempts) r.started = Date.now()
-      const round = AbortSignal.any([signal, AbortSignal.timeout(Math.max(240, r.timeout + 90) * 1000)])
-      await this.drain(r, entry.pin, signal, round)
-      // Another sample cannot help when the bank does not hold the declared model.
-      const first = r.tasks.find((t) => t.kind === 'fingerprint')
-      if (spare.length && first?.status === 'done' && !round.aborted && !r.scoreError) {
-        if (r.rank && r.rank.known !== false && r.rank.status !== 'quick') {
-          r.tasks.splice(1, 0, ...spare)
-          await this.drain(r, entry.pin, signal, round)
-        }
-      }
-      r.ended = Date.now()
-      if (!r.attempts) continue
-      if (r.auto && verdict(r).kind === 'drop') {
-        // Tell the user once per change, and look past runs that never finished.
-        const last = this.recent(r.account, r.model.id).find(
-          (x) => x.id !== r.id && verdict(x).kind !== 'fail',
-        )
-        if (!last || verdict(last).kind !== 'drop') dropped.push(entry.displayName)
-      }
-      this.save(r)
+  /** Accounts run side by side. Jobs of one account wait for each other, so it never gets more requests. */
+  private async execute(jobs: Job[], parallel: number, signal: AbortSignal) {
+    const dropped = new Set<string>()
+    const lanes = [...Map.groupBy(jobs, (j) => j.entry.id).values()]
+    const worker = async () => {
+      for (let lane = lanes.shift(); lane; lane = lanes.shift())
+        for (const job of lane) if (await this.check(job, signal)) dropped.add(job.entry.displayName)
     }
-    if (dropped.length && this.settings.auto.notify) {
-      const names = dropped.slice(0, 3).join('、') + (dropped.length > 3 ? ' 等' : '')
+    // Every worker settles before the batch counts as over, even when one cannot save.
+    const ends = await Promise.allSettled(Array.from({ length: parallel }, worker))
+    const broken = ends.find((x) => x.status === 'rejected')
+    if (broken) throw broken.reason
+    if (dropped.size && this.settings.auto.notify) {
+      const names = [...dropped].slice(0, 3).join('、') + (dropped.size > 3 ? ' 等' : '')
       try {
-        await this.alert(dropped.length + ' 个账号疑似降了', names + '。打开「降了么」查看报告。')
+        await this.alert(dropped.size + ' 个账号疑似降了', names + '。打开「降了么」查看报告。')
       } catch {
         this.autoIssue = '有账号疑似降了，但系统通知没有发出'
       }
     }
+  }
+  /** Runs and saves one report. Tells whether a scheduled run found a new drop. */
+  private async check({ entry, report: r, spare }: Job, signal: AbortSignal) {
+    if (!r.attempts) r.started = Date.now()
+    const round = AbortSignal.any([signal, AbortSignal.timeout(Math.max(240, r.timeout + 90) * 1000)])
+    await this.drain(r, entry.pin, signal, round)
+    // Another sample cannot help when the bank does not hold the declared model.
+    const first = r.tasks.find((t) => t.kind === 'fingerprint')
+    if (spare.length && first?.status === 'done' && !round.aborted && !r.scoreError) {
+      if (r.rank && r.rank.known !== false && r.rank.status !== 'quick') {
+        r.tasks.splice(1, 0, ...spare)
+        await this.drain(r, entry.pin, signal, round)
+      }
+    }
+    r.ended = Date.now()
+    if (!r.attempts) return false
+    // Tell the user once per change, and look past runs that never finished.
+    const last =
+      r.auto && verdict(r).kind === 'drop'
+        ? this.recent(r.account, r.model.id).find((x) => x.id !== r.id && verdict(x).kind !== 'fail')
+        : r
+    this.save(r)
+    return last !== r && (!last || verdict(last).kind !== 'drop')
   }
   /** Sends every queued task of one report, at most three at once and never on another account. */
   private async drain(r: Report, pin: string, signal: AbortSignal, round: AbortSignal) {

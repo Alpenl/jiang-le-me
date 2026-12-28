@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Check, Clock } from 'lucide-react'
-import type { Account, Auto, Choice, Mode, Report, Settings, Snapshot } from '../src/schema'
-import { calls, complete, defaults, groupModel, modelOf, usable, verdict } from '../src/schema'
-import { Glyph, going, Mark, Menu, ModelMenu, modes, Segments, short, span, Trend, when } from './parts'
+import type { Account, Auto, Choice, Mode, Model, Report, Settings, Snapshot } from '../src/schema'
+import { calls, complete, defaults, groupModels, modelsOf, MOST, PARALLEL, usable, verdict } from '../src/schema'
+import { Glyph, going, Mark, Menu, ModelMenu, ModelPicks, modes, Segments, short, span, Trend, when } from './parts'
 import { Detail } from './Detail'
 import './theme'
 import './style.css'
@@ -25,6 +25,10 @@ async function api(path: string, body?: object) {
   if (!response.ok) throw Error(value.error || '本机服务异常')
   return value
 }
+
+/** One line of the list: an account tested on one model. */
+type Row = { key: string; account: Account; model?: Model }
+const keyOf = (account: string, model = '') => account + '|' + model
 
 type State = Snapshot & { history: Report[] }
 const empty: State = { active: [], history: [], rev: '', busy: false, bank: '', settings: defaults }
@@ -82,7 +86,7 @@ function AutoMenu({
               onPick={(id) => save({ accounts: id === 'all' ? [] : picks.length ? picks : auto.accounts })}
             />
           </div>
-          {!some && <p className="note">只测一部分时，先点列表上方的「选择」挑账号。</p>}
+          {!some && <p className="note">只测一部分时，先在列表里勾选账号。</p>}
           <div className="line">
             怎么测
             <Segments
@@ -111,6 +115,36 @@ function AutoMenu({
         </>
       )}
     </Menu>
+  )
+}
+
+/** A checkbox that can also stand for a partly chosen group. */
+function Pick({
+  name,
+  on,
+  some,
+  disabled,
+  onPick,
+}: {
+  name: string
+  on: boolean
+  some?: boolean
+  disabled?: boolean
+  onPick: (on: boolean) => void
+}) {
+  return (
+    <label className="pick">
+      <input
+        type="checkbox"
+        aria-label={name}
+        checked={on}
+        disabled={disabled}
+        ref={(el) => {
+          if (el) el.indeterminate = !on && !!some
+        }}
+        onChange={(e) => onPick(e.target.checked)}
+      />
+    </label>
   )
 }
 
@@ -161,9 +195,9 @@ function App() {
     [offline, setOffline] = useState('')
   const [mode, setMode] = useState<Mode>('both'),
     [effort, setEffort] = useState(''),
-    [timeout, setTime] = useState(120)
+    [timeout, setTime] = useState(120),
+    [parallel, setParallel] = useState(PARALLEL)
   const [chosen, setChosen] = useState<string[]>([]),
-    [selecting, setSelecting] = useState(false),
     [open, setOpen] = useState(''),
     [query, setQuery] = useState('')
   const req = useRef(0),
@@ -189,7 +223,6 @@ function App() {
     try {
       const list: Account[] = await api('accounts')
       setAccounts(list)
-      setChosen((c) => c.filter((id) => list.some((a) => a.id === id && usable(a))))
       setOffline('')
     } catch (e) {
       setOffline((e as Error).message)
@@ -247,74 +280,96 @@ function App() {
   const saveChoice = (next: Partial<Choice>) => saveSettings({ choice: { ...choice, ...next } })
 
   const live = accounts.filter(usable)
-  const model = new Map(live.map((a) => [a.id, modelOf(a, accounts, choice)]))
-  const current = new Map(state.active.map((r) => [r.account, r]))
+  const rowsOf = (a: Account): Row[] =>
+    usable(a)
+      ? modelsOf(a, accounts, choice).map((m) => ({ key: keyOf(a.id, m.id), account: a, model: m }))
+      : [{ key: keyOf(a.id), account: a }]
+  const rows = accounts.flatMap(rowsOf)
+  const all = rows.filter((x) => x.model)
+  const current = new Map(state.active.map((r) => [keyOf(r.account, r.model.id), r]))
   const saved = state.history
     .filter((h) => !state.active.some((r) => r.id === h.id && !r.ended))
     .sort((a, b) => a.started - b.started)
-  const runsOf = (a: Account) =>
-    saved.filter((r) => r.account === a.id && r.model.id === model.get(a.id)?.id).slice(-8)
-  const last = new Map(live.map((a) => [a.id, runsOf(a).at(-1)]))
+  const runsOf = (x: Row) =>
+    saved.filter((r) => r.account === x.account.id && r.model.id === x.model?.id).slice(-8)
 
-  // Without a choice the pane follows the running account, then the one most worth a look.
-  const kinds = new Map(live.map((a) => [a.id, last.get(a.id) && verdict(last.get(a.id)!).kind]))
-  const running = state.active.find((r) => going(r) && r.attempts > 0)
+  // Without a choice the pane follows a running check, then the result most worth a look.
+  const kinds = new Map(
+    all.map((x) => {
+      const r = runsOf(x).at(-1)
+      return [x.key, r && verdict(r).kind]
+    }),
+  )
+  const running = state.active.filter((r) => going(r) && r.attempts > 0)
   const worst = (['drop', 'unsure', 'fail', 'ok'] as const)
-    .map((kind) => live.find((a) => kinds.get(a.id) === kind))
+    .map((kind) => all.find((x) => kinds.get(x.key) === kind))
     .find(Boolean)
-  const drops = live.filter((a) => kinds.get(a.id) === 'drop').length
-  const tested = live.filter((a) => kinds.get(a.id)).length
+  const drops = all.filter((x) => kinds.get(x.key) === 'drop').length
+  const tested = all.filter((x) => kinds.get(x.key)).length
   const done = state.active.filter((r) => r.ended).length
   const steps = state.active.flatMap((r) => (r.ended ? [1] : [complete(r) / r.tasks.length]))
   const overall = steps.length ? steps.reduce((a, b) => a + b, 0) / steps.length : 0
 
-  const picked = live.filter((a) => chosen.includes(a.id))
-  const targets = selecting ? picked : live
-  const levelsOf = (list: Account[]) => {
-    const sets = list.map((a) => model.get(a.id)!.efforts)
+  const picked = all.filter((x) => chosen.includes(x.key))
+  const targets = picked.length ? picked : all
+  const people = (list: Row[]) => [...new Set(list.map((x) => x.account.id))]
+  const levelsOf = (list: Row[]) => {
+    const sets = list.map((x) => x.model!.efforts)
     return (sets[0] ?? []).filter((l) => sets.every((s) => s.includes(l)))
   }
   const levels = levelsOf(targets)
   const way = modes.find((m) => m.id === mode)!
   const needBank = !state.bank && mode !== 'ability'
-  async function start(list: Account[]) {
+  async function start(list: Row[]) {
     if (needBank && !(await post('bank'))) return
     const ok = await post('start', {
-      targets: list.map((a) => ({ account: a.id, model: model.get(a.id)!.id })),
+      targets: list.map((x) => ({ account: x.account.id, model: x.model!.id })),
       mode,
       timeout,
       effort: levelsOf(list).includes(effort) ? effort : '',
+      parallel,
     })
-    if (!ok) return
-    setChosen([])
-    setSelecting(false)
-    // One account stays in view. A batch lets the pane follow along.
-    if (list.length > 1) setOpen('')
+    // One check stays in view. A batch lets the pane follow along.
+    if (ok && list.length > 1) setOpen('')
   }
 
   const search = query.trim().toLowerCase()
-  const shown = accounts.filter((a) =>
-    [a.providerName, a.name, model.get(a.id)?.id ?? ''].join(' ').toLowerCase().includes(search),
+  const shown = rows.filter((x) =>
+    [x.account.providerName, x.account.name, x.model?.id ?? ''].join(' ').toLowerCase().includes(search),
   )
-  const groups = [...new Set(shown.map((a) => a.provider))].map((provider) => {
-    const rows = shown.filter((a) => a.provider === provider)
-    const all = accounts.filter((a) => a.provider === provider && usable(a))
+  const groups = [...new Set(shown.map((x) => x.account.provider))].map((provider) => {
+    const mine = shown.filter((x) => x.account.provider === provider)
     return {
       provider,
-      name: rows[0].providerName,
-      rows,
-      ready: rows.filter(usable).map((a) => a.id),
-      model: groupModel(provider, accounts, choice),
-      models: [...new Set(all.flatMap((a) => a.models.map((m) => m.id)))],
+      name: mine[0].account.providerName,
+      rows: mine,
+      ready: mine.filter((x) => x.model).map((x) => x.key),
+      picks: groupModels(provider, accounts, choice),
+      models: [
+        ...new Set(live.filter((a) => a.provider === provider).flatMap((a) => a.models.map((m) => m.id))),
+      ],
     }
   })
-  const toggle = (ids: string[], on: boolean) =>
-    setChosen((c) => (on ? [...new Set([...c, ...ids])] : c.filter((x) => !ids.includes(x))))
+  const toggle = (keys: string[], on: boolean) =>
+    setChosen((c) => (on ? [...new Set([...c, ...keys])] : c.filter((x) => !keys.includes(x))))
 
-  const detail = accounts.find((a) => a.id === (open || (busy ? running?.account : worst?.id)))
-  const autoCount = auto.accounts.length
-    ? live.filter((a) => auto.accounts.includes(a.id)).length
-    : live.length
+  const follow = running[0] && keyOf(running[0].account, running[0].model.id)
+  const detail = rows.find((x) => x.key === (open || (busy ? follow : worst?.key)))
+  /** Swaps the model of one line, for this account only. */
+  async function swap({ account, model }: Row, id: string) {
+    const mine = modelsOf(account, accounts, choice).map((m) => m.id)
+    if (!mine.includes(id)) {
+      const next = mine.map((m) => (m === model!.id ? id : m))
+      const own = { ...choice.own, [account.id]: next }
+      const group = groupModels(account.provider, accounts, choice)
+      if (next.length === group.length && next.every((m) => group.includes(m))) delete own[account.id]
+      if (!(await saveChoice({ own }))) return
+    }
+    setOpen(keyOf(account.id, id))
+  }
+  const autoCount = all.filter(
+    (x) => !auto.accounts.length || auto.accounts.includes(x.account.id),
+  ).length
   const warning = error || state.issue || offline
   const nameOf = (id?: string) => accounts.find((a) => a.id === id)?.name ?? ''
 
@@ -347,7 +402,7 @@ function App() {
         <AutoMenu
           auto={auto}
           count={autoCount}
-          picks={picked.map((a) => a.id)}
+          picks={people(picked)}
           next={state.next}
           save={(next) => saveSettings({ auto: { ...auto, ...next } })}
         />
@@ -357,7 +412,13 @@ function App() {
           <div>
             <i className="spin" aria-hidden />
             <div>
-              <b>{running ? '正在检测 ' + nameOf(running.account) : '正在准备'}</b>
+              <b>
+                {running.length > 1
+                  ? `正在同时检测 ${running.length} 个账号`
+                  : running.length
+                    ? '正在检测 ' + nameOf(running[0].account)
+                    : '正在准备'}
+              </b>
               <small>
                 完成 {done} / {state.active.length}，可以离开这个页面，回来再看
               </small>
@@ -392,12 +453,22 @@ function App() {
               />
               秒
             </label>
+            <label className="field" title="同时检测几个账号。同一个账号的几个模型会依次检测">
+              并发
+              <input
+                type="number"
+                min={1}
+                max={MOST}
+                value={parallel || ''}
+                onChange={(e) => setParallel(+e.target.value)}
+              />
+            </label>
             <button className="primary" disabled={lock || !targets.length} onClick={() => start(targets)}>
               {pending === 'bank'
                 ? '正在下载参考库'
                 : needBank
                   ? '下载参考库并检测'
-                  : selecting
+                  : picked.length
                     ? `检测选中的 ${picked.length} 个`
                     : '检测全部'}
             </button>
@@ -405,9 +476,15 @@ function App() {
           <div className="note">
             <span>{way.info}</span>
             <span>
-              {targets.length > 0
-                ? `${targets.length} 个账号，共 ${span(calls(mode), targets.length)} 次请求，用各账号自己的额度`
-                : selecting && '在下面点选要测的账号'}
+              {targets.length > 0 &&
+                [
+                  people(targets).length + ' 个账号',
+                  targets.length > people(targets).length && targets.length + ' 项检测',
+                  `共 ${span(calls(mode), targets.length)} 次请求`,
+                  '用各账号自己的额度',
+                ]
+                  .filter(Boolean)
+                  .join('，')}
             </span>
           </div>
         </section>
@@ -430,21 +507,17 @@ function App() {
       <div className="body">
         <nav className={'list' + (accounts.length > 8 ? ' long' : '')} aria-label="账号">
           <div className="title">
-            <h2>{selecting ? `已选 ${picked.length} 个` : `${live.length} 个账号`}</h2>
-            {!selecting && !busy && tested > 0 && (
-              <small className={drops ? 'drop' : 'ok'}>{drops ? `${drops} 个疑似降了` : '没有发现降级'}</small>
+            {all.length > 1 && (
+              <Pick
+                name="选择全部"
+                on={picked.length === all.length}
+                some={picked.length > 0}
+                onPick={(on) => setChosen(on ? all.map((x) => x.key) : [])}
+              />
             )}
-            {!busy && live.length > 1 && (
-              <button
-                className="plain link"
-                aria-pressed={selecting}
-                onClick={() => {
-                  setSelecting(!selecting)
-                  setChosen([])
-                }}
-              >
-                {selecting ? '取消' : '选择'}
-              </button>
+            <h2>{picked.length ? `已选 ${picked.length} 个` : `${live.length} 个账号`}</h2>
+            {!busy && tested > 0 && (
+              <small className={drops ? 'drop' : 'ok'}>{drops ? `${drops} 个疑似降了` : '没有发现降级'}</small>
             )}
           </div>
           {accounts.length > 8 && (
@@ -456,105 +529,100 @@ function App() {
               onChange={(e) => setQuery(e.target.value)}
             />
           )}
-          {groups.map((g) => {
-            const all = g.ready.every((id) => chosen.includes(id))
-            return (
-              <section key={g.provider} aria-label={g.name}>
-                <div className="head">
-                  <Mark name={g.name} />
-                  <h3>{g.name}</h3>
-                  {selecting && g.ready.length > 1 && (
-                    <button className="plain link" onClick={() => toggle(g.ready, !all)}>
-                      {all ? '全不选' : '全选'}
-                    </button>
-                  )}
-                  {g.models.length > 0 && (
-                    <ModelMenu
-                      models={g.models}
-                      value={g.model}
-                      other=""
-                      name={`${g.name} 检测模型 ${short(g.model)}`}
-                      disabled={lock}
-                      onPick={(id) => saveChoice({ group: { ...choice.group, [g.provider]: id } })}
-                    />
-                  )}
-                </div>
-                {g.rows.map((a) => {
-                  const on = usable(a)
-                  const runs = on ? runsOf(a) : []
-                  const r = runs.at(-1)
-                  const v = r && verdict(r)
-                  const now = busy ? current.get(a.id) : undefined
-                  const wait = going(now)
-                  const run = wait && now!.attempts > 0
-                  const label = wait
-                    ? run
-                      ? '检测中'
-                      : '排队中'
-                    : (v?.label ?? (on ? '还没测' : a.enabled ? '没有可测的模型' : '未启用'))
-                  const why = wait
-                    ? run && `完成 ${complete(now!)} / ${now!.tasks.length}`
-                    : v?.why || (r && when(r.started))
-                  const id = model.get(a.id)?.id
-                  const pick = chosen.includes(a.id)
-                  return (
-                    <button
-                      key={a.id}
-                      className="row"
-                      disabled={selecting && !on}
-                      aria-label={`${a.name}，${label}，${selecting ? '选择' : '查看报告'}`}
-                      aria-pressed={selecting ? pick : undefined}
-                      aria-current={!selecting && a.id === detail?.id ? 'true' : undefined}
-                      onClick={() => (selecting ? toggle([a.id], !pick) : setOpen(a.id))}
-                    >
-                      {selecting ? (
-                        <span className="tick" aria-hidden>
-                          {pick && <Check size={13} strokeWidth={3.2} />}
-                        </span>
-                      ) : run ? (
+          {groups.map((g) => (
+            <section key={g.provider} aria-label={g.name}>
+              <div className="head">
+                {all.length > 1 && (
+                  <Pick
+                    name={'选择全部 ' + g.name}
+                    on={g.ready.length > 0 && g.ready.every((k) => chosen.includes(k))}
+                    some={g.ready.some((k) => chosen.includes(k))}
+                    disabled={!g.ready.length}
+                    onPick={(on) => toggle(g.ready, on)}
+                  />
+                )}
+                <Mark name={g.name} />
+                <h3>{g.name}</h3>
+                {g.models.length > 0 && (
+                  <ModelPicks
+                    models={g.models}
+                    picks={g.picks}
+                    name={g.name + ' 检测模型'}
+                    disabled={busy}
+                    lock={lock}
+                    onPick={(ids) => saveChoice({ group: { ...choice.group, [g.provider]: ids } })}
+                  />
+                )}
+              </div>
+              {g.rows.map((x) => {
+                const { account: a, model } = x
+                const runs = runsOf(x)
+                const r = runs.at(-1)
+                const v = r && verdict(r)
+                const now = busy ? current.get(x.key) : undefined
+                const wait = going(now)
+                const run = wait && now!.attempts > 0
+                const label = wait
+                  ? run
+                    ? '检测中'
+                    : '排队中'
+                  : (v?.label ?? (model ? '还没测' : a.enabled ? '没有可测的模型' : '未启用'))
+                const why = wait
+                  ? run && `完成 ${complete(now!)} / ${now!.tasks.length}`
+                  : v?.why || (r && when(r.started))
+                // The heading already names the model when the whole group shares one.
+                const named = model && (g.picks.length > 1 || model.id !== g.picks[0])
+                const title = a.name + (named ? ' ' + short(model.id) : '')
+                return (
+                  <div key={x.key} className="row" aria-current={x === detail ? 'true' : undefined}>
+                    {all.length > 1 && (
+                      <Pick
+                        name={'选择 ' + title}
+                        on={chosen.includes(x.key)}
+                        disabled={!model}
+                        onPick={(on) => toggle([x.key], on)}
+                      />
+                    )}
+                    <button aria-label={`${title}，${label}，查看报告`} onClick={() => setOpen(x.key)}>
+                      {run ? (
                         <i className="spin" aria-hidden />
                       ) : (
                         <Glyph kind={wait ? 'none' : (v?.kind ?? 'none')} />
                       )}
                       <span className="who">
                         <span>{a.name}</span>
+                        {named && <span className="model">{short(model.id)}</span>}
                         <small>
                           <b className={wait ? (run ? 'live' : '') : v?.kind}>{label}</b>
                           {why && ' ' + why}
-                          {id && id !== g.model && <span>单独用 {short(id)}</span>}
                         </small>
                       </span>
-                      {on && <Trend runs={runs} />}
+                      {model && <Trend runs={runs} />}
                     </button>
-                  )
-                })}
-              </section>
-            )
-          })}
+                  </div>
+                )
+              })}
+            </section>
+          ))}
           {ready && search && !groups.length && <p className="note none">没有匹配的账号。</p>}
           {ready && !accounts.length && <p className="note none">在 Magpie 里启用一个账号，再回到这里。</p>}
         </nav>
         {!detail && <Welcome count={live.length} ready={ready} bank={!!state.bank} />}
         {detail && (
           <Detail
-            key={detail.id}
-            name={detail.name}
-            usable={usable(detail)}
-            model={model.get(detail.id)?.id ?? ''}
-            models={detail.models.map((m) => m.id)}
-            runs={usable(detail) ? runsOf(detail) : []}
-            active={busy ? current.get(detail.id) : undefined}
+            key={detail.key}
+            name={detail.account.name}
+            usable={!!detail.model}
+            model={detail.model?.id ?? ''}
+            models={detail.account.models.map((m) => m.id)}
+            runs={runsOf(detail)}
+            active={busy ? current.get(detail.key) : undefined}
             peers={[...state.active, ...saved].filter(
-              (r, i, all) => r.account !== detail.id && all.findIndex((x) => x.id === r.id) === i,
+              (r, i, list) => list.findIndex((x) => x.id === r.id) === i,
             )}
             lock={lock}
             bank={state.bank}
-            onModel={(id) => {
-              const own = { ...choice.own }
-              if (id === groupModel(detail.provider, accounts, choice)) delete own[detail.id]
-              else own[detail.id] = id
-              void saveChoice({ own })
-            }}
+            onModel={(id) => swap(detail, id)}
             onAgain={() => start([detail])}
             onRetry={(id) => post('retry', { id })}
             onClose={() => setOpen('')}

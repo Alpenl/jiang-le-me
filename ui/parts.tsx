@@ -257,3 +257,45 @@ export function ModelMenu({
     </Menu>
   )
 }
+/** Chooses every model a provider's accounts are tested on. At least one stays on. */
+export function ModelPicks({
+  models,
+  picks,
+  name,
+  disabled,
+  lock,
+  onPick,
+}: {
+  models: string[]
+  picks: string[]
+  name: string
+  disabled?: boolean
+  lock?: boolean
+  onPick: (ids: string[]) => void
+}) {
+  const label = picks.length === 1 ? short(picks[0]) : picks.length + ' 个模型'
+  return (
+    <Menu label={<span>{label}</span>} name={name + ' ' + label} className="models" disabled={disabled}>
+      {() => (
+        <>
+          <p className="note">可以勾选多个，每个模型单独出结果</p>
+          {models.map((id) => {
+            const on = picks.includes(id)
+            return (
+              <label key={id}>
+                <input
+                  type="checkbox"
+                  checked={on}
+                  disabled={lock || (on && picks.length === 1)}
+                  onChange={() => onPick(models.filter((m) => (m === id ? !on : picks.includes(m))))}
+                />
+                <Mark name={id} />
+                <span>{short(id)}</span>
+              </label>
+            )
+          })}
+        </>
+      )}
+    </Menu>
+  )
+}

@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { mkdtempSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -5,12 +6,12 @@ import { join } from 'node:path'
 import { serve } from '../src/server'
 import { expect, test } from 'bun:test'
 import { questions, grade, questionPrompt } from '../src/quiz'
-import { Engine, score } from '../src/engine'
+import { Engine, parseSettings, score } from '../src/engine'
 import { catalog, publicAccount } from '../src/catalog'
 import { parsePayload, sample, routeStatus } from '../src/stream'
 import { command } from '../src/notify'
 import { fetchBank } from '../src/bank'
-import { defaults, modelOf, normalize, verdict, type Auto, type Report, type Task } from '../src/schema'
+import { defaults, modelsOf, sameModel, verdict, type Auto, type Report, type Task } from '../src/schema'
 import type { Detector } from 'lmfpd-sdk'
 
 const list = catalog(
@@ -23,7 +24,7 @@ const list = catalog(
   })),
 )
 const targets = list.map((a) => ({ account: a.id, model: 'demo/m' }))
-const input = { mode: 'ability' as const, effort: 'low', timeout: 10, targets: targets.slice(0, 2) }
+const input = { mode: 'ability' as const, effort: 'low', timeout: 10, parallel: 1, targets: targets.slice(0, 2) }
 const report = { model: list[0].models[0], timeout: 10, effort: 'low' } as Report
 const task = (): Task => ({
   kind: 'fingerprint',
@@ -73,7 +74,8 @@ test('two enabled accounts see the same quiz with separate pins and reports', as
   expect(JSON.stringify(e.snapshot().history)).not.toContain('@example.com')
   expect(e.snapshot().history!.map((r) => verdict(r).label)).toEqual(['答题正常', '答题正常'])
   await expect(e.start({ ...input, targets })).rejects.toThrow('账号')
-  await expect(e.start({ ...input, targets: [targets[0], targets[0]] })).rejects.toThrow()
+  await expect(e.start({ ...input, targets: [targets[0], targets[0]] })).rejects.toThrow('不重复')
+  for (const parallel of [0, 11, 1.5]) await expect(e.start({ ...input, parallel })).rejects.toThrow('同时')
   expect(seen).toHaveLength(2)
   e.close()
 })
@@ -361,7 +363,7 @@ test('settings survive a restart and invalid ones are refused', () => {
   const first = new Engine(path, async () => list)
   const wanted = {
     ...schedule({ hours: 24, accounts: [list[0].id] }),
-    choice: { group: { demo: 'demo/m' }, own: {} },
+    choice: { group: { demo: ['demo/m'] }, own: {} },
   }
   first.configure(wanted, 0)
   for (const auto of [{ hours: 1 }, { mode: 'ability' }, { accounts: [1] }, { on: 'yes' }])
@@ -390,9 +392,72 @@ test('an account keeps its own model, then follows the group, then its first mod
   const model = (id: string) => ({ id, api: 'responses' as const, efforts: [] })
   const make = (id: string, ids: string[]) => ({ ...publicAccount(list[0]), id, models: ids.map(model) })
   const all = [make('a', ['x', 'y']), make('b', ['x', 'y']), make('c', ['z'])]
-  const choice = { group: { demo: 'y' }, own: { b: 'x' } }
-  expect(all.map((a) => modelOf(a, all, choice).id)).toEqual(['y', 'x', 'z'])
-  expect(modelOf(all[1], all, { group: {}, own: { b: 'gone' } }).id).toBe('x')
+  const ids = (choice: Parameters<typeof modelsOf>[2]) =>
+    all.map((a) => modelsOf(a, all, choice).map((m) => m.id))
+  expect(ids({ group: { demo: ['y'] }, own: { b: ['x'] } })).toEqual([['y'], ['x'], ['z']])
+  expect(ids({ group: { demo: ['x', 'y'] }, own: {} })).toEqual([['x', 'y'], ['x', 'y'], ['z']])
+  expect(ids({ group: {}, own: { b: ['gone'] } })[1]).toEqual(['x'])
+})
+test('one model name saved by an earlier release still opens', () => {
+  const old = { ...defaults, choice: { group: { demo: 'x' }, own: { a: 'y' } } }
+  expect(parseSettings(old).choice).toEqual({ group: { demo: ['x'] }, own: { a: ['y'] } })
+  expect(() => parseSettings({ ...defaults, choice: { group: { demo: [1] }, own: {} } })).toThrow('设置')
+})
+test('accounts run side by side while the models of one account take turns', async () => {
+  const many = catalog(
+    ['a', 'b', 'c', 'd'].map((id) => ({
+      provider: 'demo',
+      pin: 'demo/' + id,
+      label: id,
+      on: true,
+      models: ['m', 'n'].map((id) => ({ id, native_endpoints: ['/v1/responses'] })),
+    })),
+  )
+  const live = new Map<string, number>()
+  let most = 0
+  const e = new Engine(
+    ':memory:',
+    async () => many,
+    async (r, t, pin) => {
+      live.set(pin, (live.get(pin) ?? 0) + 1)
+      expect(live.get(pin)).toBe(1)
+      expect(many.find((a) => a.pin === pin)!.id).toBe(r.account)
+      most = Math.max(most, live.size)
+      await Bun.sleep(5)
+      live.delete(pin)
+      t.text = correct(t)
+    },
+  )
+  const all = many.flatMap((a) => a.models.map((m) => ({ account: a.id, model: m.id })))
+  for (const [parallel, seen] of [
+    [1, 1],
+    [3, 3],
+    [10, 4],
+  ]) {
+    most = 0
+    await e.start({ ...input, effort: '', targets: all, parallel })
+    await wait(e)
+    expect(most).toBe(seen)
+    expect(e.snapshot().active.every((r) => verdict(r).kind === 'ok')).toBeTrue()
+  }
+  expect(e.snapshot().history).toHaveLength(24)
+  e.close()
+})
+test('stopping a parallel batch settles every account', async () => {
+  const e = new Engine(
+    ':memory:',
+    async () => list,
+    async (_, t, pin, signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve()))
+      signal.throwIfAborted()
+    },
+  )
+  await e.start({ ...input, parallel: 2 })
+  expect(e.snapshot().active.map((r) => r.attempts)).toEqual([1, 1])
+  e.cancel()
+  await wait(e)
+  expect(e.snapshot().active.every((r) => r.ended && verdict(r).why === '中途停止')).toBeTrue()
+  e.close()
 })
 test('notification text is passed as data on every platform', () => {
   const evil = '"; do shell script "x" <b>'
@@ -405,9 +470,60 @@ test('notification text is passed as data on every platform', () => {
 })
 test('provider spellings of one model match the reference bank', () => {
   for (const id of ['kiro-2/claude-opus-4-6', 'claude-opus-4.6', 'Claude-Opus-4-6-20260205'])
-    expect(normalize(id)).toBe('claude-opus-4.6')
-  expect(normalize('a/gpt-5.4-mini-2026-03-17')).toBe('gpt-5.4-mini')
-  expect(normalize('claude-opus-5')).not.toBe(normalize('claude-opus-4-5'))
+    expect(sameModel(id, 'claude-opus-4.6')).toBeTrue()
+  expect(sameModel('a/gpt-5.4-mini-2026-03-17', 'gpt-5.4-mini')).toBeTrue()
+  expect(sameModel('ds/deepseek-v4.1-flash', 'deepseek-v4.1-flash-1214')).toBeTrue()
+  expect(sameModel('deepseek-v4.1-flash-20261214', 'deepseek-v4.1-flash-1214')).toBeTrue()
+  for (const [a, b] of [
+    ['claude-opus-5', 'claude-opus-4-5'],
+    ['deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214'],
+    ['deepseek-v4.1-flash', 'deepseek-v4-flash-0731'],
+    ['deepseek-v4.1-flash', 'deepseek-v4.1-pro'],
+    ['mistral-large', 'mistral-large-2512'],
+  ])
+    expect(sameModel(a, b)).toBeFalse()
+})
+test('releases of one model share a verdict', async () => {
+  const judge = (model: string, odds: Record<string, number>) => {
+    const r = {
+      ...report,
+      mode: 'fingerprint',
+      model: { ...report.model, id: model },
+      tasks: [1, 2, 3].map(() => ({ kind: 'fingerprint', status: 'done', text: '', expected: 1 })),
+    } as unknown as Report
+    const results = Object.entries(odds).map(([model, probability]) => ({ model, probability, score: 1 }))
+    score(r, {
+      analyze: () => ({
+        results,
+        prediction: results[0].model,
+        probability: results[0].probability,
+        probability_status: 'reference_calibrated',
+        used_outputs: 3,
+        decision: 'scored',
+      }),
+    } as unknown as Detector)
+    return r
+  }
+  const [plain, late, old] = ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1214', 'deepseek-v4.1-flash-1017']
+  const r = judge('ds/' + plain, { [late]: 0.6, [plain]: 0.35, 'gpt-5.5': 0.05 })
+  expect([r.rank!.status, r.rank!.top]).toEqual(['match', late])
+  expect(r.rank!.probability).toBeCloseTo(0.95)
+  expect(judge(late, { [old]: 0.9, [plain]: 0.05, [late]: 0.05 }).rank!.status).toBe('different')
+  // The undated entry may be the declared release, so it does not count against it.
+  expect(judge(late, { [old]: 0.6, [plain]: 0.35, [late]: 0.05 }).rank!.status).toBe('unknown')
+  expect(judge('gpt-5.5', { [late]: 0.5, [plain]: 0.45, 'gpt-5.5': 0.05 }).rank!.status).toBe('different')
+
+  // A report an earlier release saved as a drop.
+  const path = join(tmpdir(), crypto.randomUUID() + '.sqlite')
+  new Engine(path).close()
+  const db = new Database(path)
+  const saved = { ...r, id: 'x', account: 'a', started: 1, rank: { ...r.rank!, status: 'different' } }
+  db.run('INSERT INTO runs VALUES(?,?,?)', ['x', 1, JSON.stringify(saved)])
+  db.close()
+  const e = new Engine(path)
+  expect(verdict(e.snapshot().history![0]).kind).toBe('ok')
+  e.close()
+  await rm(path)
 })
 test('the reference bank is assembled from ranges and rejected when it is damaged', async () => {
   const data = crypto.getRandomValues(new Uint8Array(65536))

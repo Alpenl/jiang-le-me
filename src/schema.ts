@@ -83,8 +83,8 @@ export type Auto = {
   mode: 'lite' | 'both'
   notify: boolean
 }
-/** Which model to test: per provider, with per-account exceptions. */
-export type Choice = { group: Record<string, string>; own: Record<string, string> }
+/** Which models to test: per provider, with per-account exceptions. */
+export type Choice = { group: Record<string, string[]>; own: Record<string, string[]> }
 export type Settings = { auto: Auto; choice: Choice }
 export type Snapshot = {
   busy: boolean
@@ -98,29 +98,42 @@ export type Snapshot = {
   issue?: string
 }
 
+/** How many accounts run at once unless the user picks another number, and the most they can pick. */
+export const PARALLEL = 3
+export const MOST = 10
 export const defaults: Settings = {
   auto: { on: false, hours: 12, accounts: [], mode: 'lite', notify: true },
   choice: { group: {}, own: {} },
 }
-/** Providers write `claude-opus-4-6` or add a release date where the reference bank has `claude-opus-4.6`. */
-export const normalize = (id: string) =>
-  id
-    .split('/')
-    .pop()!
-    .trim()
-    .toLowerCase()
-    .replace(/-(20\d{6}|20\d\d-\d\d-\d\d)$/, '')
-    .replace(/(\d)-(?=\d)/g, '$1.')
-export const usable = (a: Account) => a.enabled && a.models.length > 0
-/** The provider's current model: the saved one, else the first model of its first usable account. */
-export function groupModel(provider: string, list: Account[], choice: Choice) {
-  const mine = list.filter((a) => a.provider === provider && usable(a))
-  const saved = choice.group[provider]
-  return mine.some((a) => a.models.some((m) => m.id === saved)) ? saved : (mine[0]?.models[0].id ?? '')
+/** `claude-opus-4-6-20260205` is `claude-opus-4.6` released on `0205`. The reference bank writes `-0205`. */
+function release(id: string) {
+  const name = id.split('/').pop()!.trim().toLowerCase()
+  const day = name.match(/-(?:20\d\d-?)?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])$/)
+  return {
+    base: (day ? name.slice(0, day.index) : name).replace(/(\d)-(?=\d)/g, '$1.'),
+    day: day ? day[1] + day[2] : '',
+  }
 }
-export function modelOf(a: Account, list: Account[], choice: Choice) {
-  const has = (id?: string) => a.models.find((m) => m.id === id)
-  return has(choice.own[a.id]) ?? has(groupModel(a.provider, list, choice)) ?? a.models[0]
+/** A name without a date stands for any release of that model. Two different dates are two releases. */
+export function sameModel(a: string, b: string) {
+  const [x, y] = [release(a), release(b)]
+  return x.base === y.base && (!x.day || !y.day || x.day === y.day)
+}
+export const usable = (a: Account) => a.enabled && a.models.length > 0
+/** The provider's current models: the saved ones, else the first model of its first usable account. */
+export function groupModels(provider: string, list: Account[], choice: Choice): string[] {
+  const mine = list.filter((a) => a.provider === provider && usable(a))
+  const saved = (choice.group[provider] ?? []).filter((id) =>
+    mine.some((a) => a.models.some((m) => m.id === id)),
+  )
+  return saved.length ? saved : mine.slice(0, 1).map((a) => a.models[0].id)
+}
+export function modelsOf(a: Account, list: Account[], choice: Choice): Model[] {
+  const has = (ids: string[] = []) => a.models.filter((m) => ids.includes(m.id))
+  const own = has(choice.own[a.id])
+  if (own.length) return own
+  const group = has(groupModels(a.provider, list, choice))
+  return group.length ? group : a.models.slice(0, 1)
 }
 
 export const complete = (r: Report) => r.tasks.filter((t) => t.status === 'done').length
