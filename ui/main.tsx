@@ -11,14 +11,16 @@ import {
   Database,
   LoaderCircle,
   ArrowUpRight,
-  RotateCcw,
   ShieldCheck,
   ArrowLeft,
 } from 'lucide-react'
-import type { Account, Mode, Snapshot, Report, Task, Target } from '../src/schema'
-import { countCalls, ability, status, complete } from '../src/schema'
+import type { Account, Mode, Snapshot, Report, Target } from '../src/schema'
+import { countCalls, ability, complete } from '../src/schema'
+import { modes, modeInfo, pct, seconds, short, stamp, avg, Badge, Result, Sample } from './Report'
+import { Workbench } from './Workbench'
 import './theme'
 import './style.css'
+import './workbench.css'
 
 const key = document.querySelector<HTMLMetaElement>('meta[name=jlm-session]')!.content
 let reloading = false
@@ -36,111 +38,6 @@ async function api(path: string, body?: object) {
   }
   if (!response.ok) throw Error(value.error || '本机服务异常')
   return value
-}
-const modes = { both: '综合检测', fingerprint: '模型指纹', ability: '能力测验' }
-const modeInfo = [
-  { id: 'both', info: '3 份指纹 + 4 道能力题' },
-  { id: 'fingerprint', info: '比对模型行为与参考库' },
-  { id: 'ability', info: '逻辑、代码、计算与约束' },
-] as const
-const pct = (n?: number | null) => (n == null ? '未校准' : (n * 100).toFixed(1) + '%')
-const seconds = (n?: number) => (n == null ? '—' : n < 1000 ? n + ' ms' : (n / 1000).toFixed(1) + ' s')
-const short = (model: string) => model.slice(model.indexOf('/') + 1)
-const stamp = (n: number) =>
-  new Date(n).toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
-const tone = (s: string) =>
-  s === '通过'
-    ? 'good'
-    : ['请求失败', '路由异常', '评分异常'].includes(s)
-      ? 'bad'
-      : ['未检测', '已取消', '未启用', '等待中'].includes(s)
-        ? 'neutral'
-        : 'warn'
-const avg = (r: Report) => {
-  const a = r.tasks.flatMap((t) => (t.firstText != null ? [t.firstText] : []))
-  return a.length ? Math.round(a.reduce((x, y) => x + y) / a.length) : undefined
-}
-function Badge({ r }: { r?: Report }) {
-  const label = status(r)
-  return (
-    <span className={'badge ' + tone(label)}>
-      <i />
-      {label}
-    </span>
-  )
-}
-function Result({ r }: { r: Report }) {
-  const a = ability(r)
-  return (
-    <div className="result">
-      <Badge r={r} />
-      <small>
-        {r.rank?.top || ''}
-        {a ? '  ' + a.filter((x) => x.pass).length + '/4 题' : ''}
-        {!r.ended ? '  ' + complete(r) + '/' + r.tasks.length : ''}
-      </small>
-    </div>
-  )
-}
-function Sample({ t, i, retry }: { t: Task; i: number; retry?: () => void }) {
-  const s = { queued: '待检测', running: '生成中', done: '已完成', error: '未完成', cancelled: '已取消' }[
-    t.status
-  ]
-  return (
-    <article className="sample">
-      <div className="flex">
-        <b>{t.kind === 'ability' ? '动态能力测验' : '指纹样本 ' + (i + 1)}</b>
-        <span className={t.error ? 'red' : 'dim'}>{s}</span>
-        <span className="push">
-          {t.kind === 'fingerprint'
-            ? Math.min(t.expected, t.count) + ' / ' + t.expected
-            : t.grades
-              ? t.grades.filter((g) => g.pass).length + ' / 4 题'
-              : ''}
-        </span>
-        {retry && (
-          <button className="small" onClick={retry}>
-            <RotateCcw />
-            补测 1 次
-          </button>
-        )}
-      </div>
-      {t.kind === 'fingerprint' && <progress value={Math.min(t.expected, t.count)} max={t.expected} />}
-      <div className="meta">
-        首字节 {seconds(t.firstByte)}　首段文本 {seconds(t.firstText)}　耗时{' '}
-        {seconds(t.elapsed ?? (t.started ? Date.now() - t.started : undefined))}
-        {t.tokens != null ? '　' + t.tokens + ' tokens' : ''}
-      </div>
-      {t.error && <p className="red">{t.error}</p>}
-      {t.grades?.map((g, n) => (
-        <details key={g.name}>
-          <summary className={g.pass ? 'positive' : 'red'}>
-            {g.name} · {g.pass ? '通过' : '未通过'}
-          </summary>
-          <p>{t.questions?.[n].prompt}</p>
-          <p>
-            正确答案 {g.expected || '空字符串'}　模型回答 {g.actual || '空字符串'}
-          </p>
-        </details>
-      ))}
-      <details>
-        <summary>请求与响应</summary>
-        <p>
-          网关返回模型　{t.model || '未提供'}
-          <br />
-          实际路由　
-          {t.route === 'confirmed' ? '与指定账号一致' : t.route === 'mismatch' ? '与指定账号不符' : '未确认'}
-        </p>
-        <pre>{t.prompt}</pre>
-        <pre>{t.text || '暂无输出'}</pre>
-      </details>
-    </article>
-  )
 }
 function Detail({
   r,
@@ -240,7 +137,7 @@ function App() {
   const [loading, setLoading] = useState(true),
     [pending, setPending] = useState(false),
     [error, setError] = useState('')
-  const [tab, setTab] = useState('账号检测'),
+  const [tab, setTab] = useState('检测'),
     [mode, setMode] = useState<Mode>('both')
   const [models, setModels] = useState<Record<string, string>>({}),
     [chosen, setChosen] = useState<string[]>([])
@@ -300,7 +197,7 @@ function App() {
       const next = await api(path, body)
       req.current++
       setState(next)
-      if (path === 'start' && next.active.length === 1) setReport(next.active[0].id)
+      if (tab !== '检测' && path === 'start' && next.active.length === 1) setReport(next.active[0].id)
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -342,7 +239,7 @@ function App() {
     )
   const needBank = !state.bank && mode !== 'ability'
   const done = state.active.filter((x) => x.ended).length
-  const monitoring = tab === '账号检测'
+  const monitoring = tab === '账号看板'
   const calls = chosen.length * countCalls(mode)
   const warning = error || state.issue
   return (
@@ -351,7 +248,7 @@ function App() {
         <header className="flex">
           {window === window.parent && <h1>降了么</h1>}
           <nav className="seg">
-            {['账号检测', '历史记录'].map((t) => (
+            {['检测', '账号看板', '历史记录'].map((t) => (
               <button aria-pressed={tab === t} key={t} onClick={() => setTab(t)}>
                 {t}
               </button>
@@ -363,7 +260,20 @@ function App() {
           </span>
         </header>
         {warning && !detail && <div className="alert">{warning}</div>}
-        {monitoring ? (
+        <div hidden={tab !== '检测'}>
+          <Workbench
+            entries={entries}
+            state={state}
+            lock={lock}
+            loading={loading}
+            refresh={refresh}
+            post={post}
+            mode={mode}
+            setMode={setMode}
+            showReport={setReport}
+          />
+        </div>
+        {tab === '检测' ? null : monitoring ? (
           <>
             <section className="panel options">
               <div className="flex modes">
@@ -611,7 +521,7 @@ function App() {
                   <History />
                   <h2>还没有检测记录</h2>
                   <p>完成检测后，可在这里查看每个账号的报告。</p>
-                  <button onClick={() => setTab('账号检测')}>去检测</button>
+                  <button onClick={() => setTab('检测')}>去检测</button>
                 </div>
               ) : (
                 state.history.map((r) => (

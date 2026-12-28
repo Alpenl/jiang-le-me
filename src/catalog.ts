@@ -27,6 +27,7 @@ export function catalog(data: any[]): Entry[] {
             : 'chat_completions'
       models.push({
         id: name,
+        title: String(m.display_name || m.name || m.id),
         api,
         efforts: (m.reasoning_levels || []).filter((v: unknown) => typeof v === 'string'),
       })

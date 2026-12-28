@@ -1,5 +1,10 @@
 export type Mode = 'both' | 'fingerprint' | 'ability'
-export type Model = { id: string; api: 'responses' | 'chat_completions' | 'messages'; efforts: string[] }
+export type Model = {
+  id: string
+  title?: string
+  api: 'responses' | 'chat_completions' | 'messages'
+  efforts: string[]
+}
 export type Account = { id: string; name: string; provider: string; enabled: boolean; models: Model[] }
 export type Target = { account: string; model: string }
 export type Question = { name: string; key: string; prompt: string; answer: string }
