@@ -21,6 +21,7 @@ import './theme'
 import './style.css'
 
 const key = document.querySelector<HTMLMetaElement>('meta[name=jlm-session]')!.content
+let reloading = false
 async function api(path: string, body?: object) {
   const response = await fetch('./' + path, {
     method: body ? 'POST' : 'GET',
@@ -28,6 +29,11 @@ async function api(path: string, body?: object) {
     body: body ? JSON.stringify(body) : undefined,
   })
   const value = await response.json()
+  // A Magpie plugin host restart creates a new page nonce. Never replay a POST.
+  if (!reloading && response.status === 403 && value.error === '页面已过期，请刷新') {
+    reloading = true
+    location.reload()
+  }
   if (!response.ok) throw Error(value.error || '本机服务异常')
   return value
 }

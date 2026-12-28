@@ -1,3 +1,4 @@
+import { serve } from '../src/server'
 import { expect, test } from 'bun:test'
 import { questions, grade, questionPrompt } from '../src/quiz'
 import { Engine, score } from '../src/engine'
@@ -179,4 +180,33 @@ test('account hints distinguish similar email names without exposing phone numbe
       catalog([{ label, provider: 'demo', pin: 'id/' + i, models: ['model'] }])[0].name.split(' · ')[0],
   )
   expect(aliases).toEqual(['ab•••cd', 'ab•••ef', '123••••8900', 'demo'])
+})
+
+test('host restarts invalidate old pages and reject stale requests before dispatch', async () => {
+  const launch = () => serve(0, async () => list, new Engine(':memory:', async () => list))
+  const first = launch()
+  const page = async (port: number) => {
+    const res = await fetch('http://127.0.0.1:' + port + '/', { headers: { Origin: 'null' } })
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull()
+    return (await res.text()).match(/jlm-session" content="([^"]+)"/)![1]
+  }
+  const old = await page(first.port!)
+  first.stop()
+  const next = launch()
+  try {
+    const url = 'http://127.0.0.1:' + next.port
+    const stale = await fetch(url + '/start', {
+      method: 'POST',
+      headers: { 'X-JLM': old, Origin: 'null' },
+      body: JSON.stringify(input),
+    })
+    expect(stale.status).toBe(403)
+    expect(((await stale.json()) as { error: string }).error).toBe('页面已过期，请刷新')
+    const current = await page(next.port!)
+    const res = await fetch(url + '/state', { headers: { 'X-JLM': current, Origin: 'null' } })
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { active: unknown[] }).active).toHaveLength(0)
+  } finally {
+    next.stop()
+  }
 })
