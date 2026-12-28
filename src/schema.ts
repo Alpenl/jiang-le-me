@@ -154,7 +154,13 @@ export function verdict(r: Report): Verdict {
       : { kind: 'ok', label: '答题正常', why: '没有比对指纹' }
   }
   const matched = rank.status === 'match' || rank.status === 'quick'
-  const doubt = matched ? '指纹一致' : rank.known === false ? '参考库里没有这个模型' : '指纹证据不够'
+  const doubt = matched
+    ? '指纹一致'
+    : rank.known === false
+      ? '参考库里没有这个模型'
+      : rank.decision === 'not_model'
+        ? '数字不像模型写的'
+        : '指纹证据不够'
   if (!matched || missed)
     return { kind: 'unsure', label: '拿不准', why: [doubt, missed].filter(Boolean).join('，') }
   return { kind: 'ok', label: '没降', why: '' }

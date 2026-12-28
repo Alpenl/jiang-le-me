@@ -53,9 +53,9 @@ export function explain(r: Report) {
     if (r.rank?.known === false) return `参考库里没有 ${name}，指纹比不出结论。` + (quiz && quiz + '。')
     if (!r.rank || ['match', 'quick'].includes(r.rank.status))
       return (r.rank ? `指纹与 ${name} 一致，但` : '') + `${quiz}。再测一次会更清楚。`
-    return (
-      `最像 ${r.rank.top || '未知模型'}，但把握不到 80%。` + (quiz && quiz + '。') + '隔一会儿再测更可靠。'
-    )
+    if (!r.rank.top)
+      return '这几份数字不像模型写的，没法比对。' + (quiz && quiz + '。') + '再测一次会更清楚。'
+    return `最像 ${r.rank.top}，但把握不到 80%。` + (quiz && quiz + '。') + '隔一会儿再测更可靠。'
   }
   const lost = r.tasks.flatMap((t, i) => (t.error ? [{ t, i }] : []))
   if (!lost.length) return v.why + '。'

@@ -1,4 +1,6 @@
 import { Database } from 'bun:sqlite'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { rename, rm } from 'node:fs/promises'
 import { generateChallenges, loadDetector, type Detector } from 'lmfpd-sdk'
 import {
@@ -18,6 +20,7 @@ import { accounts, type Entry } from './catalog'
 import { grade, questions, questionPrompt } from './quiz'
 import { sample } from './stream'
 import { notify } from './notify'
+import { fetchBank } from './bank'
 
 type Job = { report: Report; entry: Entry; spare: Task[] }
 export type Start = { targets: Target[]; mode: Mode; timeout: number; effort: string }
@@ -33,7 +36,10 @@ export function score(report: Report, detector: Detector) {
     fp.map((t) => ({ text: t.status === 'done' ? t.text : '', expected_count: t.expected })),
   )
   const declared = normalize(report.model.id)
-  const known = result.results.some((x) => normalize(x.model) === declared)
+  // Without a ranking there is no telling whether the bank holds the model.
+  const known = result.results.length
+    ? result.results.some((x) => normalize(x.model) === declared)
+    : undefined
   const probability =
     result.probability_status === 'reference_calibrated' && result.used_outputs === 3
       ? result.probability
@@ -174,15 +180,16 @@ export class Engine {
   async update() {
     if (this.busy) throw Error('检测进行中，请稍后再更新参考库')
     this.preparing = true
-    const fresh = this.cache && this.cache + '.new'
+    const fresh = (this.cache ?? join(tmpdir(), crypto.randomUUID())) + '.new'
     try {
-      if (fresh) await rm(fresh, { force: true })
-      const detector = await loadDetector({ cache: fresh })
-      if (fresh) await rename(fresh, this.cache!)
+      await fetchBank(fresh)
+      const detector = await loadDetector({ cache: fresh, source: [], ttl: Infinity })
+      if (this.cache) await rename(fresh, this.cache)
       this.detector = detector
     } catch {
       throw Error(this.detector ? '参考库更新失败，继续使用现有版本' : '参考库下载失败，请检查网络后重试')
     } finally {
+      await rm(fresh, { force: true })
       this.preparing = false
     }
   }
@@ -337,7 +344,7 @@ export class Engine {
       // Another sample cannot help when the bank does not hold the declared model.
       const first = r.tasks.find((t) => t.kind === 'fingerprint')
       if (spare.length && first?.status === 'done' && !round.aborted && !r.scoreError) {
-        if (r.rank?.known && r.rank.status !== 'quick') {
+        if (r.rank && r.rank.known !== false && r.rank.status !== 'quick') {
           r.tasks.splice(1, 0, ...spare)
           await this.drain(r, entry.pin, signal, round)
         }

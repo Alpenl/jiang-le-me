@@ -64,6 +64,8 @@ export function serve(port: number, directory = accounts, engine?: Engine) {
         if (req.method === 'GET' && path === '/state')
           return json(service.snapshot(url.searchParams.get('rev')))
         if (req.method === 'POST') {
+          // Bun closes a request after 10 idle seconds; the reference bank takes longer on slow links.
+          if (path.startsWith('/bank')) server.timeout(req, 0)
           if (path === '/start') await service.start(await req.json())
           else if (path === '/retry') await service.retry(String((await req.json()).id))
           else if (path === '/settings') service.configure(await req.json())

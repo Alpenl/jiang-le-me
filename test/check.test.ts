@@ -1,4 +1,5 @@
 import { mkdtempSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { serve } from '../src/server'
@@ -8,6 +9,7 @@ import { Engine, score } from '../src/engine'
 import { catalog, publicAccount } from '../src/catalog'
 import { parsePayload, sample, routeStatus } from '../src/stream'
 import { command } from '../src/notify'
+import { fetchBank } from '../src/bank'
 import { defaults, modelOf, normalize, verdict, type Auto, type Report, type Task } from '../src/schema'
 import type { Detector } from 'lmfpd-sdk'
 
@@ -406,4 +408,68 @@ test('provider spellings of one model match the reference bank', () => {
     expect(normalize(id)).toBe('claude-opus-4.6')
   expect(normalize('a/gpt-5.4-mini-2026-03-17')).toBe('gpt-5.4-mini')
   expect(normalize('claude-opus-5')).not.toBe(normalize('claude-opus-4-5'))
+})
+test('the reference bank is assembled from ranges and rejected when it is damaged', async () => {
+  const data = crypto.getRandomValues(new Uint8Array(65536))
+  const packed = Buffer.concat(await Promise.all(Array.from({ length: 20 }, () => Bun.zstdCompress(data))))
+  const whole = Buffer.concat(Array.from({ length: 20 }, () => data))
+  const cut = 700_000
+  const files: Record<string, Buffer> = { a: packed.subarray(0, cut), b: packed.subarray(cut) }
+  let sha256 = new Bun.CryptoHasher('sha256').update(whole).digest('hex')
+  let failing = 0
+  const host = (ranges: boolean, down = false) =>
+    Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const name = new URL(req.url).pathname
+        if (name === '/bundle.json')
+          return Response.json({ files: { 'shared_detector.bin': { parts: ['a', 'b'], sha256 } } })
+        if (down && ++failing) return new Response('', { status: 503 })
+        const file = files[name.replace('/chunks/', '')]!
+        if (!ranges) return new Response(new Uint8Array(file))
+        const [from, to] = req.headers.get('range')!.slice(6).split('-').map(Number) as [number, number]
+        const end = Math.min(to + 1, file.length)
+        return new Response(new Uint8Array(file.subarray(from, end)), {
+          status: 206,
+          headers: { 'content-range': `bytes ${from}-${end - 1}/${file.length}` },
+        })
+      },
+    })
+  const hosts = [host(true, true), host(true), host(false)]
+  const urls = hosts.map((h) => `http://127.0.0.1:${h.port}/`)
+  const path = join(tmpdir(), crypto.randomUUID())
+  try {
+    for (const use of [urls.slice(0, 2), [urls[2]!]]) {
+      await fetchBank(path, use)
+      const saved = Buffer.from(await Bun.file(path).arrayBuffer())
+      expect(saved.subarray(4 + saved.readUInt32LE(0)).equals(whole)).toBe(true)
+    }
+    expect(failing).toBeGreaterThan(0)
+    sha256 = 'wrong'
+    await expect(fetchBank(path, [urls[1]!])).rejects.toThrow('Checksum')
+  } finally {
+    hosts.forEach((h) => h.stop(true))
+    await rm(path, { force: true })
+  }
+})
+test('a reply without a ranking is not blamed on the reference bank', () => {
+  const r = {
+    model: { id: 'claude/claude-opus-5' },
+    mode: 'fingerprint',
+    tasks: [
+      { kind: 'fingerprint', status: 'done', route: 'confirmed', text: '1 2 3', expected: 3, count: 3 },
+    ],
+  } as unknown as Report
+  score(r, {
+    analyze: () => ({
+      results: [],
+      prediction: '',
+      used_outputs: 1,
+      decision: 'not_model',
+      probability: null,
+    }),
+  } as unknown as Detector)
+  expect(r.rank!.known).toBeUndefined()
+  expect(verdict(r)).toMatchObject({ kind: 'unsure', why: '数字不像模型写的' })
 })
