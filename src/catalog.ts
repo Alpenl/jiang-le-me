@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Account, Model } from './schema'
 export const gateway = 'http://127.0.0.1:3425/v1'
-export type Entry = Account & { pin: string }
+export type Entry = Account & { pin: string; displayName: string }
 
 export function catalog(data: any[]): Entry[] {
   const entries = new Map<string, Entry>()
@@ -31,16 +31,33 @@ export function catalog(data: any[]): Entry[] {
         efforts: (m.reasoning_levels || []).filter((v: unknown) => typeof v === 'string'),
       })
     }
-    const label = String(a.label || '')
-      .trim()
-      .replace(
-        /([^\s@]+)@[^\s@]+/g,
-        (_, local: string) => local.slice(0, 2) + '•••' + (local.length >= 5 ? local.slice(-2) : ''),
-      )
-      .replace(/(\d{3})\d{3,}(\d{4})/g, '$1••••$2')
-      .slice(0, 36)
-    const name = (a.kind === 'key' ? 'Key' : label || a.provider) + ' · ' + id.slice(0, 4)
-    entries.set(id, { id, provider: a.provider, name, enabled: a.on === true, pin: a.pin, models })
+    // Only the live account directory carries personal labels. Reports link by stable ID.
+    const label = String(a.label || '').trim()
+    const displayName = a.kind === 'key' ? 'API 密钥' : label || '未命名账号'
+    const name = a.provider + ' · ' + id.slice(0, 4)
+    entries.set(id, {
+      id,
+      provider: a.provider,
+      name,
+      displayName,
+      enabled: a.on === true,
+      pin: a.pin,
+      models,
+    })
+  }
+  // Disambiguate only identical labels within one provider, never expose a routing pin.
+  const groups = new Map<string, Entry[]>()
+  for (const entry of entries.values()) {
+    const key = JSON.stringify([entry.provider, entry.displayName])
+    const group = groups.get(key) ?? []
+    group.push(entry)
+    groups.set(key, group)
+  }
+  for (const group of groups.values()) {
+    if (group.length > 1)
+      group.forEach((entry, i) => {
+        entry.displayName += '（' + (i + 1) + '）'
+      })
   }
   return [...entries.values()].sort(
     (a, b) => Number(b.enabled) - Number(a.enabled) || a.provider.localeCompare(b.provider),
@@ -56,6 +73,6 @@ export async function accounts() {
   const json: any = await r.json()
   return catalog(json.data ?? json)
 }
-export function publicAccount({ pin, ...rest }: Entry): Account {
-  return rest
+export function publicAccount({ pin, displayName, ...rest }: Entry): Account {
+  return { ...rest, name: displayName }
 }

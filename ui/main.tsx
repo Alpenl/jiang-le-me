@@ -308,6 +308,8 @@ function App() {
     }
   }
   const targets: Target[] = chosen.map((account) => ({ account, model: models[account] }))
+  const names = new Map(entries.map((a) => [a.id, a.name]))
+  const accountName = (r: Report) => names.get(r.account) ?? r.name
   const combined = [...state.active, ...state.history.filter((h) => !state.active.some((a) => a.id === h.id))]
   const detail = combined.find((r) => r.id === report)
   const selectedModels = entries
@@ -319,7 +321,7 @@ function App() {
   const visible = entries.filter(
     (a) =>
       (!filter || filter === a.provider) &&
-      (a.provider + a.name + models[a.id]).toLowerCase().includes(query.trim().toLowerCase()),
+      [a.provider, a.name, models[a.id]].join(' ').toLowerCase().includes(query.trim().toLowerCase()),
   )
   const available = visible.filter((a) => a.enabled && a.models.length)
   const all = available.length > 0 && available.every((a) => chosen.includes(a.id))
@@ -480,6 +482,7 @@ function App() {
                           <td>
                             <input
                               type="checkbox"
+                              id={'account-' + a.id}
                               aria-label={a.name}
                               disabled={lock || !a.enabled || !a.models.length}
                               checked={checked}
@@ -487,10 +490,10 @@ function App() {
                             />
                           </td>
                           <td>
-                            <div className="alias">
+                            <label className="alias" htmlFor={'account-' + a.id}>
                               <b title={a.name}>{a.name}</b>
                               <small>{a.provider}</small>
-                            </div>
+                            </label>
                           </td>
                           <td>
                             <select
@@ -614,7 +617,7 @@ function App() {
                 state.history.map((r) => (
                   <button className="history" key={r.id} onClick={() => setReport(r.id)}>
                     <div>
-                      <b>{r.name}</b>
+                      <b>{accountName(r)}</b>
                       <small>
                         {r.model.id} · {modes[r.mode]}
                       </small>
@@ -631,7 +634,7 @@ function App() {
       </main>
       {detail && (
         <Detail
-          r={detail}
+          r={{ ...detail, name: accountName(detail) }}
           old={old}
           close={() => setReport('')}
           retry={!lock ? (index) => post('start', { retry: { id: detail.id, index } }) : undefined}

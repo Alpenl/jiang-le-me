@@ -306,7 +306,20 @@ td select {
   max-width: 100%;
   font-size: 13px;
 }
-.alias b,
+.alias {
+  display: block;
+  max-width: clamp(200px, 29vw, 370px);
+  cursor: pointer;
+}
+.alias,
+.history > div:first-child {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.alias b {
+  font-weight: 500;
+}
 .result small {
   display: block;
   max-width: clamp(120px, 18vw, 220px);
@@ -517,8 +530,8 @@ pre {
   .tools {
     padding: 12px;
   }
-  .alias b {
-    max-width: 115px;
+  .alias {
+    max-width: 27vw;
   }
 }
 @media (max-width: 680px) {
@@ -571,7 +584,10 @@ pre {
     font-size: 12px;
     padding: 4px;
   }
-  .alias b,
+  .alias {
+    max-width: 32vw;
+    font-size: 12px;
+  }
   .result small {
     max-width: 24vw;
     font-size: 11px;

@@ -33,11 +33,11 @@ const wait = async (engine: Engine) => {
 }
 const correct = (t: Task) => JSON.stringify(Object.fromEntries(t.questions!.map((q) => [q.key, q.answer])))
 
-test('directory strips pins and masks personal labels', () => {
+test('directory shows the Magpie label but excludes routing pins', () => {
   expect(list).toHaveLength(3)
   expect(list[0].models[0].api).toBe('responses')
   expect(JSON.stringify(list.map(publicAccount))).not.toContain('demo/one')
-  expect(publicAccount(list[0]).name).not.toContain('@')
+  expect(publicAccount(list[0]).name).toBe('one@example.com')
   expect(routeStatus('a/中文', encodeURIComponent('a/中文'))).toBe('confirmed')
   expect(routeStatus('a/b', null)).toBe('unknown')
 })
@@ -64,6 +64,7 @@ test('two enabled accounts see the same quiz with separate pins and reports', as
   await wait(e)
   expect(seen).toEqual(['demo/one', 'demo/two'])
   expect(new Set(prompts).size).toBe(1)
+  expect(JSON.stringify(e.snapshot().history)).not.toContain('@example.com')
   expect(e.snapshot().history.map(status)).toEqual(['通过', '通过'])
   await expect(e.start({ ...input, targets })).rejects.toThrow('账号')
   await expect(e.start({ ...input, targets: [targets[0], targets[0]] })).rejects.toThrow()
@@ -174,12 +175,25 @@ test('partial ranking excludes stalled samples and never displays calibrated con
   expect(r.rank?.status).toBe('partial')
 })
 
-test('account hints distinguish similar email names without exposing phone numbers', () => {
-  const aliases = ['abtestcd@example.com', 'abtestef@example.com', '12345678900', '  '].map(
-    (label, i) =>
-      catalog([{ label, provider: 'demo', pin: 'id/' + i, models: ['model'] }])[0].name.split(' · ')[0],
+test('complete email, phone and alias labels remain readable and searchable', () => {
+  const labels = ['someone.with.a.long.email.address+one@example.com', '12345678900', '个人账号']
+  const entries = catalog(
+    labels.map((label, i) => ({ label, provider: 'demo', pin: 'id/' + i, models: ['model'] })),
   )
-  expect(aliases).toEqual(['ab•••cd', 'ab•••ef', '123••••8900', 'demo'])
+  expect(entries.map(publicAccount).map((a) => a.name)).toEqual(labels)
+})
+test('identical labels are distinct, key material and routing pins stay private', () => {
+  const rows = catalog(
+    ['同名', '同名', '  ', 'sensitive'].map((label, i) => ({
+      label,
+      provider: 'demo',
+      kind: i === 3 ? 'key' : 'account',
+      pin: 'private/' + i,
+      models: [],
+    })),
+  ).map(publicAccount)
+  expect(rows.map((a) => a.name)).toEqual(['同名（1）', '同名（2）', '未命名账号', 'API 密钥'])
+  expect(JSON.stringify(rows)).not.toMatch(/sensitive|private\//)
 })
 
 test('host restarts invalidate old pages and reject stale requests before dispatch', async () => {
