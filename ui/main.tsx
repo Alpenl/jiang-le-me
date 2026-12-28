@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { Check, Clock } from 'lucide-react'
 import type { Account, Auto, Choice, Mode, Report, Settings, Snapshot } from '../src/schema'
-import { calls, defaults, groupModel, modelOf, usable, verdict } from '../src/schema'
-import { Bars, going, Menu, ModelMenu, modes, Segments, short, span, Trend, when } from './parts'
+import { calls, complete, defaults, groupModel, modelOf, usable, verdict } from '../src/schema'
+import { Glyph, going, Mark, Menu, ModelMenu, modes, Segments, short, span, Trend, when } from './parts'
 import { Detail } from './Detail'
 import './theme'
 import './style.css'
@@ -32,18 +33,25 @@ function AutoMenu({
   auto,
   count,
   picks,
+  next,
   save,
 }: {
   auto: Auto
   count: number
   picks: string[]
+  next?: number
   save: (next: Partial<Auto>) => void
 }) {
   const some = picks.length || auto.accounts.length
   const daily = (count * 24) / auto.hours
   return (
     <Menu
-      label={auto.on ? `每 ${auto.hours} 小时自动测` : '自动检测'}
+      label={
+        <>
+          <Clock size={14} aria-hidden className={auto.on ? 'ok' : ''} />
+          {auto.on ? `每 ${auto.hours} 小时自动测` : '自动检测'}
+        </>
+      }
       name={auto.on ? `自动检测，每 ${auto.hours} 小时` : '自动检测'}
       className="auto"
     >
@@ -74,7 +82,7 @@ function AutoMenu({
               onPick={(id) => save({ accounts: id === 'all' ? [] : picks.length ? picks : auto.accounts })}
             />
           </div>
-          {!some && <p className="note">只测一部分时，先在列表里勾选账号。</p>}
+          {!some && <p className="note">只测一部分时，先点列表上方的「选择」挑账号。</p>}
           <div className="line">
             怎么测
             <Segments
@@ -96,10 +104,51 @@ function AutoMenu({
               onChange={() => save({ notify: !auto.notify })}
             />
           </label>
-          <p className="note foot">每天约 {span(calls(auto.mode), daily)} 次请求。Magpie 开着时才会运行。</p>
+          <p className="note foot">
+            每天约 {span(calls(auto.mode), daily)} 次请求。Magpie 开着时才会运行。
+            {next && `下次 ${when(next)}。`}
+          </p>
         </>
       )}
     </Menu>
+  )
+}
+
+function Welcome({ count, ready, bank }: { count: number; ready: boolean; bank: boolean }) {
+  if (!count)
+    return (
+      <article className="detail welcome">
+        <h2>{ready ? '没有可检测的账号' : '正在读取账号'}</h2>
+        {ready && <p>在 Magpie 里启用一个账号，再回到这里。</p>}
+      </article>
+    )
+  return (
+    <article className="detail welcome">
+      <h2>看看你的账号有没有被换成小模型</h2>
+      <p>已从 Magpie 读到 {count} 个账号，每个账号都用这两种办法检查。</p>
+      <div>
+        <div className="tile">
+          <div className="sample" aria-hidden>
+            {[9, 22, 14, 27, 11, 18, 30, 8, 20, 25, 12, 16, 28, 10].map((h, i) => (
+              <i key={i} style={{ height: h }} />
+            ))}
+          </div>
+          <h3>比指纹</h3>
+          <p>让模型随手写一串数字，再和参考库比对。每个模型的习惯都不一样。</p>
+        </div>
+        <div className="tile">
+          <div className="sample" aria-hidden>
+            <b>48 × 18 = 864</b>
+            <Check size={18} strokeWidth={2.8} className="ok" />
+          </div>
+          <h3>做智商题</h3>
+          <p>四道现出的题，查逻辑、代码、计算和听不听话。答错会标出错在哪一步。</p>
+        </div>
+      </div>
+      {!bank && (
+        <p className="note">比指纹要先下载参考库，约 8 MB，慢的网络要一两分钟。只做智商题不用下载。</p>
+      )}
+    </article>
   )
 }
 
@@ -114,6 +163,7 @@ function App() {
     [effort, setEffort] = useState(''),
     [timeout, setTime] = useState(120)
   const [chosen, setChosen] = useState<string[]>([]),
+    [selecting, setSelecting] = useState(false),
     [open, setOpen] = useState(''),
     [query, setQuery] = useState('')
   const req = useRef(0),
@@ -162,7 +212,8 @@ function App() {
   }, [])
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen('')
+      // Only the one-column layout has a list to go back to.
+      if (e.key === 'Escape' && innerWidth < 760) setOpen('')
     }
     window.addEventListener('keydown', esc)
     return () => window.removeEventListener('keydown', esc)
@@ -205,49 +256,26 @@ function App() {
     saved.filter((r) => r.account === a.id && r.model.id === model.get(a.id)?.id).slice(-8)
   const last = new Map(live.map((a) => [a.id, runsOf(a).at(-1)]))
 
-  // Headline: the answer first, then the counts behind it.
-  const tally = { drop: 0, ok: 0, plain: 0, unsure: 0, fail: 0, none: 0 }
-  for (const r of last.values()) {
-    const v = r && verdict(r)
-    tally[!v ? 'none' : v.kind === 'ok' && !r.rank ? 'plain' : v.kind]++
-  }
-  const tested = live.length - tally.none
-  const words = [
-    [tally.ok, '个没降'],
-    [tally.plain, '个答题正常'],
-    [tally.unsure, '个拿不准'],
-    [tally.fail, '个没测成'],
-    [tally.none, '个还没测'],
-  ]
-    .filter(([n]) => n)
-    .map(([n, text]) => n + ' ' + text)
-    .join('，')
+  // Without a choice the pane follows the running account, then the one most worth a look.
+  const kinds = new Map(live.map((a) => [a.id, last.get(a.id) && verdict(last.get(a.id)!).kind]))
+  const running = state.active.find((r) => going(r) && r.attempts > 0)
+  const worst = (['drop', 'unsure', 'fail', 'ok'] as const)
+    .map((kind) => live.find((a) => kinds.get(a.id) === kind))
+    .find(Boolean)
+  const drops = live.filter((a) => kinds.get(a.id) === 'drop').length
+  const tested = live.filter((a) => kinds.get(a.id)).length
   const done = state.active.filter((r) => r.ended).length
-  let title = '看看你的账号降了没'
-  let subtitle = `已从 Magpie 读到 ${live.length} 个可用账号，还没有检测过。`
-  if (busy) {
-    title = state.active.length ? `正在检测，完成 ${done} / ${state.active.length}` : '正在准备'
-    subtitle = '账号逐个检测，可以离开这个页面，回来再看。'
-  } else if (tested) {
-    title = tally.drop
-      ? `${tally.drop} 个账号疑似降了`
-      : tally.ok === live.length
-        ? `${live.length} 个账号都没降`
-        : '没有发现降级'
-    subtitle = words && words + '。'
-  } else if (!live.length) {
-    title = ready ? '没有可检测的账号' : '正在读取账号'
-    subtitle = ready ? '在 Magpie 里启用一个账号，再回到这里。' : ''
-  }
-  if (!busy && state.next) subtitle += `下次自动检测 ${when(state.next)}。`
+  const steps = state.active.flatMap((r) => (r.ended ? [1] : [complete(r) / r.tasks.length]))
+  const overall = steps.length ? steps.reduce((a, b) => a + b, 0) / steps.length : 0
 
   const picked = live.filter((a) => chosen.includes(a.id))
-  const targets = picked.length ? picked : live
+  const targets = selecting ? picked : live
   const levelsOf = (list: Account[]) => {
     const sets = list.map((a) => model.get(a.id)!.efforts)
     return (sets[0] ?? []).filter((l) => sets.every((s) => s.includes(l)))
   }
   const levels = levelsOf(targets)
+  const way = modes.find((m) => m.id === mode)!
   const needBank = !state.bank && mode !== 'ability'
   async function start(list: Account[]) {
     if (needBank && !(await post('bank'))) return
@@ -257,7 +285,11 @@ function App() {
       timeout,
       effort: levelsOf(list).includes(effort) ? effort : '',
     })
-    if (ok) setChosen([])
+    if (!ok) return
+    setChosen([])
+    setSelecting(false)
+    // One account stays in view. A batch lets the pane follow along.
+    if (list.length > 1) setOpen('')
   }
 
   const search = query.trim().toLowerCase()
@@ -279,111 +311,107 @@ function App() {
   const toggle = (ids: string[], on: boolean) =>
     setChosen((c) => (on ? [...new Set([...c, ...ids])] : c.filter((x) => !ids.includes(x))))
 
-  const detail = accounts.find((a) => a.id === open)
+  const detail = accounts.find((a) => a.id === (open || (busy ? running?.account : worst?.id)))
   const autoCount = auto.accounts.length
     ? live.filter((a) => auto.accounts.includes(a.id)).length
     : live.length
   const warning = error || state.issue || offline
-  const name = modes.find((m) => m.id === mode)!.name
+  const nameOf = (id?: string) => accounts.find((a) => a.id === id)?.name ?? ''
 
   return (
-    <main className={detail ? 'split' : ''}>
+    <main className={open ? 'opened' : ''}>
       <header className="top">
-        <div>
-          <h1>{title}</h1>
-          <p>{subtitle}</p>
-        </div>
-        <div className="actions">
-          <div className="flex">
-            {busy ? (
-              <button onClick={() => post('cancel')}>停止检测</button>
-            ) : (
-              <>
-                {picked.length > 0 && (
-                  <button className="plain" onClick={() => setChosen([])}>
-                    取消选择
-                  </button>
-                )}
-                <AutoMenu
-                  auto={auto}
-                  count={autoCount}
-                  picks={picked.map((a) => a.id)}
-                  save={(next) => saveSettings({ auto: { ...auto, ...next } })}
-                />
-                <Menu label={name} name={'检测方式 ' + name} className="ways">
-                  {() => (
-                    <>
-                      {modes.map((m) => (
-                        <button
-                          key={m.id}
-                          className="way"
-                          aria-pressed={m.id === mode}
-                          onClick={() => setMode(m.id)}
-                        >
-                          <i />
-                          <b>{m.name}</b>
-                          <small>每个账号 {span(calls(m.id))} 次请求</small>
-                          <small>{m.info}</small>
-                        </button>
-                      ))}
-                      <div className="more">
-                        <div className="line">
-                          推理档位
-                          <Segments
-                            name="推理档位"
-                            value={levels.includes(effort) ? effort : ''}
-                            options={[{ id: '', name: '默认' }, ...levels.map((id) => ({ id, name: id }))]}
-                            onPick={setEffort}
-                          />
-                        </div>
-                        <label className="line">
-                          等待首个答案
-                          <span>
-                            <input
-                              type="number"
-                              min={10}
-                              max={600}
-                              value={timeout || ''}
-                              onChange={(e) => setTime(+e.target.value)}
-                            />{' '}
-                            秒
-                          </span>
-                        </label>
-                        <div className="line">
-                          指纹参考库
-                          <span className="dim">
-                            {state.bank ? '已就绪，' + state.bank.slice(0, 10) : '首次检测时自动下载'}
-                            {state.bank && (
-                              <button disabled={lock} onClick={() => post('bank/update')}>
-                                {pending === 'bank/update' ? '正在更新' : '更新'}
-                              </button>
-                            )}
-                          </span>
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </Menu>
-                <button className="primary" disabled={lock || !targets.length} onClick={() => start(targets)}>
-                  {pending === 'bank'
-                    ? '正在下载参考库'
-                    : needBank
-                      ? '下载参考库并检测'
-                      : picked.length
-                        ? `检测选中的 ${picked.length} 个`
-                        : '检测全部'}
-                </button>
-              </>
-            )}
-          </div>
-          <small>
-            {busy
-              ? '停止后，已完成的结果会保留'
-              : targets.length > 0 &&
-                `${targets.length} 个账号共 ${span(calls(mode), targets.length)} 次请求，用各账号自己的额度`}
-          </small>
-        </div>
+        <span className="logo" aria-hidden>
+          <svg viewBox="0 0 24 24">
+            <rect x="3" y="4" width="4.6" height="16" rx="1.6" />
+            <rect x="9.7" y="9.5" width="4.6" height="10.5" rx="1.6" />
+            <rect x="16.4" y="15" width="4.6" height="5" rx="1.6" />
+          </svg>
+        </span>
+        <h1>降了么</h1>
+        <button
+          className="bank"
+          disabled={lock}
+          title={state.bank ? '检查参考库更新' : '下载参考库，约 8 MB'}
+          onClick={() => post(state.bank ? 'bank/update' : 'bank')}
+        >
+          <i className={state.bank ? 'ok' : ''} />
+          {pending === 'bank'
+            ? '正在下载参考库'
+            : pending === 'bank/update'
+              ? '正在更新参考库'
+              : state.bank
+                ? '参考库 ' + state.bank.slice(5, 10).replace('-', '/')
+                : '参考库未下载'}
+        </button>
+        <AutoMenu
+          auto={auto}
+          count={autoCount}
+          picks={picked.map((a) => a.id)}
+          next={state.next}
+          save={(next) => saveSettings({ auto: { ...auto, ...next } })}
+        />
       </header>
+      {busy ? (
+        <section className="bar-card busy" aria-label="检测进度">
+          <div>
+            <i className="spin" aria-hidden />
+            <div>
+              <b>{running ? '正在检测 ' + nameOf(running.account) : '正在准备'}</b>
+              <small>
+                完成 {done} / {state.active.length}，可以离开这个页面，回来再看
+              </small>
+            </div>
+            <button onClick={() => post('cancel')}>停止检测</button>
+          </div>
+          <span className="bar">
+            <i style={{ width: overall * 100 + '%' }} />
+          </span>
+        </section>
+      ) : (
+        <section className="bar-card" aria-label="检测设置">
+          <div>
+            <Segments name="检测方式" value={mode} options={modes} onPick={setMode} />
+            <div className="field">
+              推理
+              <Segments
+                name="推理档位"
+                value={levels.includes(effort) ? effort : ''}
+                options={[{ id: '', name: '默认' }, ...levels.map((id) => ({ id, name: id }))]}
+                onPick={setEffort}
+              />
+            </div>
+            <label className="field" title="等待首个答案的最长时间">
+              超时
+              <input
+                type="number"
+                min={10}
+                max={600}
+                value={timeout || ''}
+                onChange={(e) => setTime(+e.target.value)}
+              />
+              秒
+            </label>
+            <button className="primary" disabled={lock || !targets.length} onClick={() => start(targets)}>
+              {pending === 'bank'
+                ? '正在下载参考库'
+                : needBank
+                  ? '下载参考库并检测'
+                  : selecting
+                    ? `检测选中的 ${picked.length} 个`
+                    : '检测全部'}
+            </button>
+          </div>
+          <div className="note">
+            <span>{way.info}</span>
+            <span>
+              {targets.length > 0
+                ? `${targets.length} 个账号，共 ${span(calls(mode), targets.length)} 次请求，用各账号自己的额度`
+                : selecting && '在下面点选要测的账号'}
+            </span>
+          </div>
+        </section>
+      )}
       {warning && (
         <div className="alert" role="alert">
           {warning}
@@ -400,8 +428,26 @@ function App() {
         </div>
       )}
       <div className="body">
-        <div className="groups">
-          {accounts.length > 10 && (
+        <nav className={'list' + (accounts.length > 8 ? ' long' : '')} aria-label="账号">
+          <div className="title">
+            <h2>{selecting ? `已选 ${picked.length} 个` : `${live.length} 个账号`}</h2>
+            {!selecting && !busy && tested > 0 && (
+              <small className={drops ? 'drop' : 'ok'}>{drops ? `${drops} 个疑似降了` : '没有发现降级'}</small>
+            )}
+            {!busy && live.length > 1 && (
+              <button
+                className="plain link"
+                aria-pressed={selecting}
+                onClick={() => {
+                  setSelecting(!selecting)
+                  setChosen([])
+                }}
+              >
+                {selecting ? '取消' : '选择'}
+              </button>
+            )}
+          </div>
+          {accounts.length > 8 && (
             <input
               type="search"
               placeholder="搜索账号、供应商或模型"
@@ -410,81 +456,85 @@ function App() {
               onChange={(e) => setQuery(e.target.value)}
             />
           )}
-          {groups.map((g) => (
-            <section key={g.provider} aria-label={g.name}>
-              <div className="head">
-                <h2>{g.name}</h2>
-                {g.models.length > 0 && (
-                  <ModelMenu
-                    models={g.models}
-                    value={g.model}
-                    other=""
-                    name={`${g.name} 检测模型 ${short(g.model)}`}
-                    disabled={lock}
-                    onPick={(id) => saveChoice({ group: { ...choice.group, [g.provider]: id } })}
-                  />
-                )}
-                {g.ready.length > 1 && (
-                  <button
-                    className="plain push"
-                    disabled={busy}
-                    onClick={() => toggle(g.ready, !g.ready.every((id) => chosen.includes(id)))}
-                  >
-                    {g.ready.every((id) => chosen.includes(id)) ? '取消这一组' : '选这一组'}
-                  </button>
-                )}
-              </div>
-              <div className="rows">
+          {groups.map((g) => {
+            const all = g.ready.every((id) => chosen.includes(id))
+            return (
+              <section key={g.provider} aria-label={g.name}>
+                <div className="head">
+                  <Mark name={g.name} />
+                  <h3>{g.name}</h3>
+                  {selecting && g.ready.length > 1 && (
+                    <button className="plain link" onClick={() => toggle(g.ready, !all)}>
+                      {all ? '全不选' : '全选'}
+                    </button>
+                  )}
+                  {g.models.length > 0 && (
+                    <ModelMenu
+                      models={g.models}
+                      value={g.model}
+                      other=""
+                      name={`${g.name} 检测模型 ${short(g.model)}`}
+                      disabled={lock}
+                      onPick={(id) => saveChoice({ group: { ...choice.group, [g.provider]: id } })}
+                    />
+                  )}
+                </div>
                 {g.rows.map((a) => {
                   const on = usable(a)
                   const runs = on ? runsOf(a) : []
                   const r = runs.at(-1)
                   const v = r && verdict(r)
-                  const now = current.get(a.id)
-                  const label = v?.label ?? (on ? '还没测' : a.enabled ? '没有可测的模型' : '未启用')
+                  const now = busy ? current.get(a.id) : undefined
+                  const wait = going(now)
+                  const run = wait && now!.attempts > 0
+                  const label = wait
+                    ? run
+                      ? '检测中'
+                      : '排队中'
+                    : (v?.label ?? (on ? '还没测' : a.enabled ? '没有可测的模型' : '未启用'))
+                  const why = wait
+                    ? run && `完成 ${complete(now!)} / ${now!.tasks.length}`
+                    : v?.why || (r && when(r.started))
                   const id = model.get(a.id)?.id
+                  const pick = chosen.includes(a.id)
                   return (
-                    <div key={a.id} className={'row' + (a.id === open ? ' open' : '')}>
-                      <label>
-                        <input
-                          type="checkbox"
-                          aria-label={'选择 ' + a.name}
-                          disabled={busy || !on}
-                          checked={chosen.includes(a.id)}
-                          onChange={(e) => toggle([a.id], e.target.checked)}
-                        />
-                      </label>
-                      <button
-                        aria-label={`${a.name}，${label}，查看报告`}
-                        aria-expanded={a.id === open}
-                        onClick={() => setOpen(a.id === open ? '' : a.id)}
-                      >
-                        <span className="who">
-                          {a.name}
-                          {id && id !== g.model && <small>单独用 {short(id)}</small>}
+                    <button
+                      key={a.id}
+                      className="row"
+                      disabled={selecting && !on}
+                      aria-label={`${a.name}，${label}，${selecting ? '选择' : '查看报告'}`}
+                      aria-pressed={selecting ? pick : undefined}
+                      aria-current={!selecting && a.id === detail?.id ? 'true' : undefined}
+                      onClick={() => (selecting ? toggle([a.id], !pick) : setOpen(a.id))}
+                    >
+                      {selecting ? (
+                        <span className="tick" aria-hidden>
+                          {pick && <Check size={13} strokeWidth={3.2} />}
                         </span>
-                        {busy && now && going(now) ? (
-                          <span className="step">
-                            <Bars r={now} />
-                            {now.attempts ? '检测中' : '排队中'}
-                          </span>
-                        ) : (
-                          <span className="say">
-                            <b className={v?.kind}>{label}</b>
-                            {v?.why && <span>{v.why}</span>}
-                          </span>
-                        )}
-                        <Trend runs={runs} />
-                        <small className="at">{r && !(busy && now && going(now)) && when(r.started)}</small>
-                      </button>
-                    </div>
+                      ) : run ? (
+                        <i className="spin" aria-hidden />
+                      ) : (
+                        <Glyph kind={wait ? 'none' : (v?.kind ?? 'none')} />
+                      )}
+                      <span className="who">
+                        <span>{a.name}</span>
+                        <small>
+                          <b className={wait ? (run ? 'live' : '') : v?.kind}>{label}</b>
+                          {why && ' ' + why}
+                          {id && id !== g.model && <span>单独用 {short(id)}</span>}
+                        </small>
+                      </span>
+                      {on && <Trend runs={runs} />}
+                    </button>
                   )
                 })}
-              </div>
-            </section>
-          ))}
-          {ready && search && !groups.length && <p className="dim">没有匹配的账号。</p>}
-        </div>
+              </section>
+            )
+          })}
+          {ready && search && !groups.length && <p className="note none">没有匹配的账号。</p>}
+          {ready && !accounts.length && <p className="note none">在 Magpie 里启用一个账号，再回到这里。</p>}
+        </nav>
+        {!detail && <Welcome count={live.length} ready={ready} bank={!!state.bank} />}
         {detail && (
           <Detail
             key={detail.id}
