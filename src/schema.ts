@@ -59,6 +59,7 @@ export type Ranking = {
   status: 'match' | 'quick' | 'different' | 'partial' | 'unknown'
 }
 export type Report = {
+  batch?: string
   id: string
   account: string
   name: string
@@ -76,6 +77,13 @@ export type Report = {
   scoreError?: string
   attempts: number
 }
+export type QuizSet = {
+  manual: string[]
+  scheduled: string[]
+  custom: Pick<Question, 'key' | 'name' | 'prompt' | 'answer'>[]
+}
+export const intervals = [0.5, 1, 6, 12, 24]
+export const intervalLabel = (hours: number) => hours === 0.5 ? '30 分钟' : hours + ' 小时'
 export type Auto = {
   on: boolean
   hours: number
@@ -83,12 +91,12 @@ export type Auto = {
   accounts: string[]
   /** Explicit, non-empty selection captured when the user applies checked rows. */
   targets?: Target[]
-  mode: 'lite' | 'both'
+  mode: Mode
   notify: boolean
 }
 /** Which models to test: per provider, with per-account exceptions. */
 export type Choice = { group: Record<string, string[]>; own: Record<string, string[]> }
-export type Settings = { auto: Auto; choice: Choice }
+export type Settings = { auto: Auto; choice: Choice; quiz?: QuizSet }
 export type Snapshot = {
   busy: boolean
   active: Report[]

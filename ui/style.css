@@ -1247,7 +1247,7 @@ code {
 
 /* The settings no longer fit on one line with the button. */
 @container (max-width: 1100px) {
-  .primary {
+  .bar-card .primary {
     flex: 1 0 100%;
   }
 }
@@ -1313,4 +1313,87 @@ code {
   .spin {
     animation: none;
   }
+}
+
+/* Question selection uses the same columns for built-in and user-authored items. */
+.q-pick, .questions header button, .questions .plain {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+}
+.q-pick { color: var(--link); }
+.questions {
+  width: min(540px, calc(100% - 24px));
+  max-width: none;
+  max-height: min(720px, calc(100% - 24px));
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 0;
+  box-shadow: 0 16px 50px #0002;
+}
+.questions[open] { display: flex; flex-direction: column; }
+.questions::backdrop { background: rgb(0 0 0 / 28%); }
+.questions header, .questions footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+}
+.questions header { justify-content: space-between; border-bottom: 1px solid var(--line); }
+.questions h2 { font-size: 15px; }
+.questions h3 { margin: 14px 0 6px; }
+.questions footer { border-top: 1px solid var(--line); }
+.questions footer small { margin-right: auto; }
+.questions footer .primary { margin: 0; }
+.questions .q-list, .questions form {
+  padding: 14px 18px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.q-row {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) repeat(2, 62px);
+  align-items: center;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.q-row small { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.q-row b { overflow-wrap: anywhere; font-weight: 550; }
+.q-row input, .q-row label { justify-self: center; cursor: pointer; }
+.q-row input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.q-row label { display: grid; justify-items: center; gap: 4px; }
+.q-heading { font-size: 12px; color: var(--dim); margin-top: 6px; }
+.q-heading b { font-size: 13px; color: var(--ink); }
+.questions .plain { min-height: 22px; padding: 0 5px; font-size: 12px; }
+.q-link { color: var(--link); }
+.q-preview, .ask { white-space: pre-wrap; }
+.q-preview { margin-top: 6px; background: var(--soft); border-radius: 8px; padding: 10px; }
+.q-confirm { font-size: 12px; }
+.q-error { padding: 6px 18px; }
+.questions form label { display: grid; gap: 5px; margin-bottom: 12px; }
+.questions form input, .questions textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--soft);
+  resize: vertical;
+  font: inherit;
+}
+.auto .seg button { padding-inline: 7px; }
+.auto .q-interval .seg { width: 100%; }
+.auto .q-interval button { flex: 1; padding-inline: 3px; }
+.picker button span { white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.pips { flex-wrap: wrap; justify-content: flex-end; max-width: 90px; }
+@media (max-width: 520px) {
+  .q-row { grid-template-columns: minmax(0,1fr) repeat(2, 46px); }
+  .questions header, .questions footer, .questions .q-list, .questions form { padding: 10px 12px; }
+  .q-row small { white-space: normal; overflow-wrap: anywhere; }
+  .auto .seg button { font-size: 12px; padding-inline: 4px; }
 }

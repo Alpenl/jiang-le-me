@@ -71,7 +71,10 @@ export function serve(port: number, directory = accounts, engine?: Engine) {
           else if (path === '/settings') service.configure(await req.json())
           else if (path === '/cancel') service.cancel()
           else if (path === '/bank') await service.load(true)
-          else if (path === '/bank/update') await service.update()
+          else if (path === '/bank/update') {
+            const bankResult = await service.update()
+            return json({ ...service.snapshot(), bankResult })
+          }
           else return json({}, 404)
           return json(service.snapshot())
         }

@@ -154,7 +154,7 @@ function Quiz({ r, peers }: { r: Report; peers: Report[] }) {
   const same = peers.flatMap((p) => {
     if (p.id === r.id) return []
     const t = p.tasks.find((x) => x.kind === 'ability')
-    return t?.prompt === task.prompt && t.grades ? [t.grades[at].pass] : []
+    return p.batch === r.batch && t?.prompt === task.prompt && t.grades?.[at] ? [t.grades[at].pass] : []
   })
   const right = same.filter(Boolean).length
   const big = (value: string) => (value === '' ? '空字符串' : value)
@@ -163,8 +163,8 @@ function Quiz({ r, peers }: { r: Report; peers: Report[] }) {
       <div className="picker">
         <h3>智商题</h3>
         {grades.map((x, i) => (
-          <button key={x.name} aria-pressed={i === at} onClick={() => setAt(i)}>
-            {x.name}
+          <button key={x.name} title={x.name} aria-pressed={i === at} onClick={() => setAt(i)}>
+            <span>{x.name}</span>
             <b className={x.pass ? 'ok' : 'drop'}>{x.pass ? '答对' : '答错'}</b>
           </button>
         ))}
@@ -322,9 +322,9 @@ function Progress({ r, last }: { r: Report; last?: Report }) {
       : { queued: '等待', done: '完成', error: '没有完成', cancelled: '已停止' }[t.status]
   const text = (t: Task) => {
     if (t.error) return t.error
-    if (t.status === 'queued') return t.kind === 'ability' ? '四道题一次发出' : '还没开始'
+    if (t.status === 'queued') return t.kind === 'ability' ? t.expected + ' 道题一次发出' : '还没开始'
     const first = t.firstText != null ? `首段 ${seconds(t.firstText)}` : t.count ? '' : '等待首个答案'
-    if (t.kind === 'ability') return t.status === 'done' ? '四道题已答完，' + first : first || '正在接收答案'
+    if (t.kind === 'ability') return t.status === 'done' ? t.expected + ' 道题已答完，' + first : first || '正在接收答案'
     return `${Math.min(t.count, t.expected)} / ${t.expected} 个数字` + (first && '，' + first)
   }
   return (

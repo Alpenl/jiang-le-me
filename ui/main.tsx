@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Check, ChevronRight, Clock } from 'lucide-react'
+import { Check, ChevronRight, Clock, ListChecks } from 'lucide-react'
 import type { Account, Auto, Choice, Mode, Model, Report, Settings, Snapshot, Target } from '../src/schema'
-import { calls, complete, defaults, groupModels, modelsOf, MOST, PARALLEL, schedulePlan, summaryOf, usable, verdict } from '../src/schema'
+import { initialQuiz } from '../src/quiz'
+import { QuestionPicker } from './QuestionPicker'
+import { intervalLabel, intervals, calls, complete, defaults, groupModels, modelsOf, MOST, PARALLEL, schedulePlan, summaryOf, usable, verdict } from '../src/schema'
 import { Glyph, going, Mark, Menu, ModelMenu, ModelPicks, modes, Segments, short, span, Trend, when } from './parts'
 import { Detail } from './Detail'
 import './theme'
@@ -43,6 +45,7 @@ function AutoMenu({
   accounts,
   settings,
   picks,
+  choose,
   next,
   saving,
   save,
@@ -50,6 +53,7 @@ function AutoMenu({
   accounts: Account[]
   settings: Settings
   picks: Row[]
+  choose: () => void
   next?: number
   saving: boolean
   save: (next: Partial<Auto>) => void
@@ -70,24 +74,24 @@ function AutoMenu({
       label={
         <>
           <Clock size={14} aria-hidden className={auto.on ? 'ok' : ''} />
-          {auto.on ? `每 ${auto.hours} 小时自动测` : '自动检测'}
+          {auto.on ? `每 ${intervalLabel(auto.hours)}自动测` : '自动检测'}
         </>
       }
-      name={auto.on ? `自动检测，每 ${auto.hours} 小时` : '自动检测'}
+      name={auto.on ? `自动检测，每 ${intervalLabel(auto.hours)}` : '自动检测'}
       className="auto"
     >
-      {() => (
+      {(close) => (
         <>
           <label className="line">
             <b>自动检测</b>
             <input type="checkbox" role="switch" disabled={saving} checked={auto.on} onChange={() => save({ on: !auto.on })} />
           </label>
-          <div className="line">
+          <div className="line q-interval">
             多久一次
             <Segments
               name="多久一次" disabled={saving}
               value={auto.hours}
-              options={[6, 12, 24].map((id) => ({ id, name: id + ' 小时' }))}
+              options={intervals.map((id) => ({ id, name: intervalLabel(id) }))}
               onPick={(hours) => save({ hours })}
             />
           </div>
@@ -142,24 +146,31 @@ function AutoMenu({
             <Segments
               name="怎么测" disabled={saving}
               value={auto.mode}
-              options={[
-                { id: 'lite', name: '省额度' },
-                { id: 'both', name: '综合检测' },
-              ]}
+              options={modes}
               onPick={(mode) => save({ mode })}
             />
           </div>
+          {auto.mode !== 'fingerprint' && (
+            <div className="line">
+              自动检测题目
+              <button disabled={saving} onClick={() => { close(); choose() }}>
+                选题 · {(settings.quiz ?? initialQuiz).scheduled.length} 题
+              </button>
+            </div>
+          )}
           <label className="line">
             疑似降了时通知我
             <input
               type="checkbox"
               role="switch"
-              checked={auto.notify}
+              disabled={saving || auto.mode === 'ability'}
+              checked={auto.mode !== 'ability' && auto.notify}
               onChange={() => save({ notify: !auto.notify })}
             />
           </label>
           <p className="note foot">
             {auto.on ? '每天约' : '开启后每天约'} {estimate(targets.length)} 次请求。Magpie 开着时才会运行。
+            {auto.mode === 'ability' && '只做智商题不判定模型降级。'}
             {next && `下次 ${when(next)}。`}
           </p>
         </>
@@ -226,7 +237,7 @@ function Welcome({ count, ready, bank }: { count: number; ready: boolean; bank: 
             <Check size={18} strokeWidth={2.8} className="ok" />
           </div>
           <h3>做智商题</h3>
-          <p>四道现出的题，查逻辑、代码、计算和听不听话。答错会标出错在哪一步。</p>
+          <p>勾选内置题或添加自己的题目。每道题单独判分，内置题附解题步骤。</p>
         </div>
       </div>
       {!bank && (
@@ -241,8 +252,10 @@ function App() {
   const [state, setState] = useState(empty)
   const [ready, setReady] = useState(false),
     [pending, setPending] = useState(''),
+    [bankNotice, setBankNotice] = useState(''),
     [error, setError] = useState(''),
     [offline, setOffline] = useState('')
+  const [picking, pickQuestions] = useState<'manual' | 'scheduled'>()
   const [mode, setMode] = useState<Mode>('both'),
     [effort, setEffort] = useState(''),
     [timeout, setTime] = useState(120),
@@ -297,7 +310,7 @@ function App() {
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
       // Only the one-column layout has a list to go back to.
-      if (e.key === 'Escape' && innerWidth < 760) setOpen('')
+      if (e.key === 'Escape' && innerWidth < 760 && !document.querySelector('dialog[open]')) setOpen('')
     }
     window.addEventListener('keydown', esc)
     return () => window.removeEventListener('keydown', esc)
@@ -307,10 +320,17 @@ function App() {
     return () => clearInterval(t)
   }, [state.busy])
 
+  useEffect(() => {
+    if (!bankNotice) return
+    const timer = setTimeout(() => setBankNotice(''), 6000)
+    return () => clearTimeout(timer)
+  }, [bankNotice])
+
   async function post(path: string, body: object = {}) {
     if (path === 'cancel') stopped.current++
     const generation = stopped.current
     setPending(path)
+    if (path.startsWith('bank')) setBankNotice('')
     setError('')
     req.current++
     try {
@@ -318,6 +338,9 @@ function App() {
       if (generation !== stopped.current) return false
       req.current++
       accept(next)
+      if (path === 'bank/update')
+        setBankNotice(next.bankResult === 'current' ? '已是最新' : '已更新')
+      else if (path === 'bank') setBankNotice('已下载')
       return true
     } catch (e) {
       if (generation === stopped.current) setError((e as Error).message)
@@ -329,8 +352,13 @@ function App() {
 
   const { busy, settings } = state
   const preparing = ['start', 'retry', 'bank', 'bank/update'].includes(pending)
+  const bankAction = pending === 'bank/update' ? '正在检查参考库更新' : pending === 'bank' ? '正在下载参考库' : ''
   const lock = busy || !!pending
-  const { auto, choice } = settings
+  const { auto, choice, quiz = initialQuiz } = settings
+  function choose(side: 'manual' | 'scheduled') {
+    setError('')
+    pickQuestions(side)
+  }
   const saveSettings = (next: Partial<Settings>) => post('settings', { ...settings, ...next })
   const saveChoice = (next: Partial<Choice>) => saveSettings({ choice: { ...choice, ...next } })
 
@@ -441,53 +469,63 @@ function App() {
         <button
           className="bank"
           disabled={lock}
-          title={state.bank ? '检查参考库更新' : '下载参考库，约 8 MB'}
+          aria-live="polite"
+          title={state.bank ? '参考库构建时间 ' + state.bank.slice(0, 16).replace('T', ' ') + ' UTC，点击检查更新' : '下载参考库，约 8 MB'}
           onClick={() => post(state.bank ? 'bank/update' : 'bank')}
         >
           <i className={state.bank ? 'ok' : ''} />
-          {pending === 'bank'
-            ? '正在下载参考库'
-            : pending === 'bank/update'
-              ? '正在更新参考库'
-              : state.bank
-                ? '参考库 ' + state.bank.slice(5, 10).replace('-', '/')
-                : '参考库未下载'}
+          {bankAction || (state.bank ? '参考库 ' + state.bank.slice(5, 10).replace('-', '/') : '参考库未下载')}
+          {!bankAction && bankNotice && <span className="ok">· {bankNotice}</span>}
         </button>
         <AutoMenu
           accounts={accounts}
           settings={settings}
           picks={picked}
+          choose={() => choose('scheduled')}
           saving={!!pending}
           next={state.next}
           save={(next) => saveSettings({ auto: { ...auto, ...next } })}
         />
       </header>
+      {picking && (
+        <QuestionPicker value={quiz} source={picking} close={() => pickQuestions(undefined)}
+          saving={!!pending} error={error} save={(quiz) => saveSettings({ quiz })} />
+      )}
       {busy || preparing ? (
-        <section className="bar-card busy" aria-label="检测进度">
+        <section className="bar-card busy" aria-label={bankAction || '检测进度'}>
           <div>
             <i className="spin" aria-hidden />
             <div>
               <b>
-                {running.length > 1
+                {bankAction || (running.length > 1
                   ? `正在同时检测 ${running.length} 个账号`
                   : running.length
                     ? '正在检测 ' + nameOf(running[0].account)
-                    : pending.startsWith('bank') ? '正在下载参考库' : '正在准备'}
+                    : '正在准备')}
               </b>
               <small>
-                完成 {done} / {state.active.length}，可以离开这个页面，回来再看
+                {bankAction
+                  ? state.bank ? '有新版时会自动下载，更新失败会保留现有版本' : '首次下载约 8 MB，请稍候'
+                  : `完成 ${done} / ${state.active.length}，可以离开这个页面，回来再看`}
               </small>
             </div>
-            <button disabled={pending === 'cancel'} onClick={() => post('cancel')}>停止检测</button>
+            <button disabled={pending === 'cancel'} onClick={() => post('cancel')}>
+              {bankAction ? '取消' : '停止检测'}
+            </button>
           </div>
-          <span className="bar">
+          {!bankAction && <span className="bar">
             <i style={{ width: overall * 100 + '%' }} />
-          </span>
+          </span>}
         </section>
       ) : (
         <section className="bar-card" aria-label="检测设置">
           <div>
             <Segments name="检测方式" value={mode} options={modes} onPick={setMode} />
+            {mode !== 'fingerprint' && (
+              <button className="q-pick" disabled={lock} onClick={() => choose('manual')}>
+                <ListChecks size={15} aria-hidden />选题 · {quiz.manual.length} 题
+              </button>
+            )}
             <div className="field">
               推理
               <Segments

@@ -3,7 +3,7 @@ import { ChevronDown } from 'lucide-react'
 import { ability, verdict, type Mode, type Report, type Task } from '../src/schema'
 
 export const modes: { id: Mode; name: string; info: string }[] = [
-  { id: 'both', name: '综合检测', info: '三份指纹加四道智商题，结论最可靠' },
+  { id: 'both', name: '综合检测', info: '三份指纹加所选智商题，结论最可靠' },
   { id: 'lite', name: '省额度', info: '先测一份指纹和智商题，对不上再补到三份' },
   { id: 'fingerprint', name: '只比指纹', info: '看回答习惯像不像声明的模型' },
   { id: 'ability', name: '只做智商题', info: '不需要参考库，只看答得对不对' },
@@ -42,7 +42,7 @@ export function explain(r: Report) {
   const name = short(r.model.id)
   const grades = ability(r)
   const right = grades?.filter((g) => g.pass).length ?? 0
-  const quiz = grades ? (right === grades.length ? '四道智商题全对' : `智商题答对 ${right} 道`) : ''
+  const quiz = grades ? (right === grades.length ? `${grades.length} 道智商题全对` : `智商题答对 ${right} / ${grades.length} 道`) : ''
   if (v.kind === 'drop') return `声明的是 ${name}，回答习惯却更像 ${r.rank!.top}。` + (quiz && quiz + '。')
   if (v.kind === 'ok') {
     if (!r.rank) return quiz + '。这次没有比对指纹，不能说明模型有没有被换。'

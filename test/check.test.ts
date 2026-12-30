@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { serve } from '../src/server'
 import { expect, test } from 'bun:test'
-import { questions, grade, questionPrompt } from '../src/quiz'
+import { questions, grade, questionPrompt, initialQuiz, selectedQuiz, parseQuiz, candy } from '../src/quiz'
 import { Engine, parseSettings, score } from '../src/engine'
 import { catalog, publicAccount } from '../src/catalog'
 import { parsePayload, sample, routeStatus } from '../src/stream'
@@ -368,7 +368,7 @@ test('settings survive a restart and invalid ones are refused', () => {
     choice: { group: { demo: ['demo/m'] }, own: {} },
   }
   first.configure(wanted, 0)
-  for (const auto of [{ hours: 1 }, { mode: 'ability' }, { accounts: [1] }, { on: 'yes' }])
+  for (const auto of [{ hours: 0.25 }, { mode: 'other' }, { accounts: [1] }, { on: 'yes' }])
     expect(() => first.configure({ ...wanted, auto: { ...wanted.auto, ...auto } })).toThrow('设置')
   first.close()
   const second = new Engine(path, async () => list)
@@ -542,7 +542,7 @@ test('the reference bank is assembled from ranges and rejected when it is damage
       fetch(req) {
         const name = new URL(req.url).pathname
         if (name === '/bundle.json')
-          return Response.json({ files: { 'shared_detector.bin': { parts: ['a', 'b'], sha256 } } })
+          return Response.json({ built_at: '2026-12-27T08:00:00Z', files: { 'shared_detector.bin': { parts: ['a', 'b'], sha256 } } })
         if (down && ++failing) return new Response('', { status: 503 })
         const file = files[name.replace('/chunks/', '')]!
         if (!ranges) return new Response(new Uint8Array(file))
@@ -852,4 +852,165 @@ test('a cancelled bank transfer does not start another network request', async (
     await expect(fetchBank('unused', [String(server.url)], signal)).rejects.toThrow()
     expect(calls).toBe(0)
   } finally { server.stop(true) }
+})
+
+test('bank checks skip unchanged downloads, repair corrupt data and reject stale mirrors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'jlm-update-'))
+  const path = join(dir, 'bank.bin')
+  const fresh = path + '.new'
+  let stamp = '2026-12-27T08:00:00Z'
+  const current = { path, builtAt: stamp }
+  const input = Buffer.from('detector fixture')
+  const packed = await Bun.zstdCompress(input)
+  const sha256 = new Bun.CryptoHasher('sha256').update(input).digest('hex')
+  let chunks = 0
+  const host = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(req) {
+      const route = new URL(req.url).pathname
+      if (route === '/broken/bundle.json') return new Response('<html>')
+      if (route.endsWith('/bundle.json'))
+        return Response.json({ built_at: stamp, files: { 'shared_detector.bin': { parts: ['a'], sha256 } } })
+      chunks++
+      return new Response(new Uint8Array(packed))
+    },
+  })
+  try {
+    const urls = [String(host.url)]
+    expect(await fetchBank(path, urls)).toBe('updated')
+    const original = await Bun.file(path).arrayBuffer()
+    expect(await fetchBank(fresh, [urls[0] + 'broken/', ...urls], undefined, current)).toBe('current')
+    expect(chunks).toBe(1)
+    expect(await Bun.file(fresh).exists()).toBe(false)
+    stamp = '2026-12-26T08:00:00Z'
+    await expect(fetchBank(fresh, urls, undefined, current)).rejects.toThrow('Stale')
+    expect(chunks).toBe(1)
+    expect(await Bun.file(path).arrayBuffer()).toEqual(original)
+    stamp = '2026-12-27T09:00:00Z'
+    expect(await fetchBank(fresh, urls, undefined, current)).toBe('updated')
+    expect(chunks).toBe(2)
+    stamp = current.builtAt
+    const corrupted = new Uint8Array(original.slice(0))
+    corrupted[corrupted.length - 1] = 0
+    await Bun.write(path, corrupted)
+    expect(await fetchBank(fresh, urls, undefined, current)).toBe('updated')
+    expect(await Bun.file(fresh).arrayBuffer()).toEqual(original)
+    expect(chunks).toBe(3)
+  } finally {
+    host.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+const ownQuiz = {
+  manual: ['candy', 'q_example'],
+  scheduled: ['code'],
+  custom: [{ key: 'q_example', name: '星期推算', prompt: '周二的下一天是？只写星期几。', answer: '星期三' }],
+}
+
+test('candy minimum holds even with adaptive choice of shape', () => {
+  // At most 20 draws: an adversary gives watermelon, then apple, then peach
+  // within each shape. No split can make either pair, even if the next choice
+  // of shape depends on what has been drawn.
+  const minimum = +candy.answer
+  expect(minimum).toBe(21)
+  for (let round = 0; round < minimum; round++) {
+    const star = minimum - 1 - round
+    if (star > 17 || round > 24) continue
+    expect((round > 8 && star > 11) || (round > 15 && star > 4)).toBeFalse()
+  }
+  // For 9 rounds and 12 stars every feasible allocation makes a pair.
+  for (let a = 0; a <= 7; a++) for (let p = 0; p <= 9; p++) {
+    if (9 - a - p < 0 || 9 - a - p > 8) continue
+    for (let x = 0; x <= 7; x++) for (let y = 0; y <= 6; y++) {
+      if (minimum - 9 - x - y < 0 || minimum - 9 - x - y > 4) continue
+      expect(a * y + p * x).toBeGreaterThan(0)
+    }
+  }
+  expect(grade([candy], '{"candy":21}')[0].pass).toBeTrue()
+  expect(grade([candy], '{"candy":20}')[0].pass).toBeFalse()
+})
+
+test('invalid quiz selections and duplicate or blank custom items never expand a run', () => {
+  for (const patch of [
+    { manual: [] }, { scheduled: ['lost'] }, { manual: ['code', 'code'] },
+    { custom: [] }, { custom: [ownQuiz.custom[0], ownQuiz.custom[0]] },
+    ...[{ answer: ' ' }, { name: '摸糖问题' }, { key: 'candy' }, { prompt: 'x'.repeat(2001) }]
+      .map((bad) => ({ custom: [{ ...ownQuiz.custom[0], ...bad }] })),
+  ]) expect(() => parseQuiz({ ...ownQuiz, ...patch })).toThrow()
+  expect(selectedQuiz(initialQuiz, true)).toHaveLength(4)
+  expect(selectedQuiz(initialQuiz, false)).toHaveLength(5)
+  expect(grade([{ ...candy, answer: '未作答' }], '{}')[0].pass).toBeFalse()
+})
+
+test('manual and scheduled quizzes persist independently and only selected prompts reach the model', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'jlm-quiz-')), 'runs.sqlite')
+  const first = new Engine(path, async () => list)
+  first.configure({ ...schedule({ mode: 'ability', hours: 0.5 }), quiz: ownQuiz }, 0)
+  first.close()
+  const prompts: string[] = []
+  const engine = new Engine(path, async () => list, async (_, task) => {
+    prompts.push(task.prompt)
+    task.text = correct(task)
+  })
+  expect(engine.snapshot().settings.quiz).toEqual(ownQuiz)
+  await engine.tick(hour / 2 - 1)
+  expect(prompts).toHaveLength(0)
+  await engine.start(input)
+  await wait(engine)
+  expect(prompts).toHaveLength(2)
+  expect(prompts[0]).toBe(prompts[1])
+  expect(prompts[0]).toContain('五角星')
+  expect(prompts[0]).toContain('周二')
+  expect(prompts[0]).not.toContain('星期三')
+  expect(prompts[0]).not.toContain('JavaScript')
+  const manual = engine.snapshot().history!
+  expect(manual[0].batch).toBe(manual[1].batch)
+  expect(manual[0].tasks[0].grades?.map((g) => g.pass)).toEqual([true, true])
+  await engine.tick(hour / 2)
+  await wait(engine)
+  expect(engine.snapshot().next).toBe(hour)
+  expect(prompts).toHaveLength(4)
+  expect(prompts[2]).toContain('JavaScript')
+  expect(prompts[2]).not.toContain('五角星')
+  expect(prompts[2]).not.toContain('周二')
+  expect(engine.snapshot().active[0].batch).not.toBe(manual[0].batch)
+  engine.configure({ ...schedule({ mode: 'ability', hours: 1 }), quiz: ownQuiz }, hour)
+  expect(engine.snapshot().next).toBe(2 * hour)
+  await engine.tick(2 * hour)
+  await wait(engine)
+  expect(engine.snapshot().next).toBe(3 * hour)
+  expect(prompts).toHaveLength(6)
+  engine.close()
+})
+
+test('retry keeps the saved custom prompt and answer after deletion', async () => {
+  let attempt = 0
+  const engine = new Engine(':memory:', async () => list, async (_, t) => {
+    if (!attempt++) throw Error('failed')
+    t.text = '{"custom1":"星期三"}'
+  })
+  engine.configure({ ...defaults, quiz: { ...ownQuiz, manual: ['q_example'] } })
+  await engine.start({ ...input, targets: [targets[0]] })
+  await wait(engine)
+  const [report] = engine.snapshot().history!
+  engine.configure({ ...defaults, quiz: initialQuiz })
+  await engine.retry(report.id)
+  await wait(engine)
+  const task = engine.snapshot().active[0].tasks[0]
+  expect(task.prompt).toContain('周二')
+  expect(task.grades?.[0].pass).toBeTrue()
+  engine.close()
+})
+
+test('scheduled fingerprint-only checks send no quiz and keep the three-sample budget', async () => {
+  const { engine } = rig(() => '1')
+  engine.configure({ ...schedule({ mode: 'fingerprint', hours: 1 }), quiz: ownQuiz }, 0)
+  await engine.tick(hour)
+  await wait(engine)
+  const [report] = engine.snapshot().history!
+  expect(report.tasks).toHaveLength(3)
+  expect(report.tasks.every((t) => t.kind === 'fingerprint')).toBeTrue()
+  engine.close()
 })

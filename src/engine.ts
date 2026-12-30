@@ -5,6 +5,8 @@ import { rename, rm } from 'node:fs/promises'
 import { generateChallenges, loadDetector, type Detector } from 'lmfpd-sdk'
 import {
   defaults,
+  intervals,
+  type QuizSet,
   modelsOf,
   MOST,
   PARALLEL,
@@ -19,7 +21,7 @@ import {
   type Task,
 } from './schema'
 import { accounts, type Entry } from './catalog'
-import { grade, questions, questionPrompt } from './quiz'
+import { grade, initialQuiz, parseQuiz, selectedQuiz, questionPrompt } from './quiz'
 import { sample } from './stream'
 import { notify } from './notify'
 import { fetchBank } from './bank'
@@ -103,11 +105,11 @@ const fingerprints = (n: number): Task[] =>
     status: 'queued',
   }))
 /** `spare` holds the two samples an economy run only sends when the first one does not settle it. */
-function plan(mode: Mode): { tasks: Task[]; spare: Task[] } {
+function plan(mode: Mode, set: QuizSet, auto: boolean): { tasks: Task[]; spare: Task[] } {
   const prints = mode === 'ability' ? [] : fingerprints(3)
   const spare = mode === 'lite' ? prints.splice(1) : []
   if (mode === 'fingerprint') return { tasks: prints, spare }
-  const q = questions()
+  const q = selectedQuiz(set, auto)
   const quiz: Task = {
     kind: 'ability',
     prompt: questionPrompt(q),
@@ -137,8 +139,8 @@ export function parseSettings(value: any): Settings {
   if (
     typeof a?.on !== 'boolean' ||
     typeof a.notify !== 'boolean' ||
-    ![6, 12, 24].includes(a.hours) ||
-    !['lite', 'both'].includes(a.mode) ||
+    !intervals.includes(a.hours) ||
+    !['lite', 'both', 'ability', 'fingerprint'].includes(a.mode) ||
     !Array.isArray(a.accounts) ||
     a.accounts.length > LIMIT ||
     a.accounts.some((x: unknown) => typeof x !== 'string')
@@ -165,6 +167,7 @@ export function parseSettings(value: any): Settings {
   return {
     auto,
     choice: { group: map(value.choice?.group), own: map(value.choice?.own) },
+    ...(value.quiz === undefined ? {} : { quiz: parseQuiz(value.quiz) }),
   }
 }
 
@@ -216,12 +219,17 @@ export class Engine {
     const download = (this.download = new AbortController())
     const fresh = (this.cache ?? join(tmpdir(), crypto.randomUUID())) + '.new'
     try {
-      await fetchBank(fresh, undefined, download.signal)
+      const current = this.cache && this.detector
+        ? { path: this.cache, builtAt: this.detector.builtAt }
+        : undefined
+      const result = await fetchBank(fresh, undefined, download.signal, current)
       download.signal.throwIfAborted()
+      if (result === 'current') return result
       const detector = await loadDetector({ cache: fresh, source: [], ttl: Infinity })
       download.signal.throwIfAborted()
       if (this.cache) await rename(fresh, this.cache)
       this.detector = detector
+      return result
     } catch {
       if (download.signal.aborted) throw Error('已停止下载')
       throw Error(this.detector ? '参考库更新失败，继续使用现有版本' : '参考库下载失败，请检查网络后重试')
@@ -272,6 +280,9 @@ export class Engine {
     // Notification preferences do not change dispatch. Fixed plans ignore manual model changes.
     const scope = (s: Settings) => JSON.stringify([
       s.auto.on, s.auto.hours, s.auto.mode, s.auto.targets ?? [s.auto.accounts, s.choice],
+      s.auto.mode === 'fingerprint' ? null : (s.quiz ?? initialQuiz).scheduled.map(
+        (key) => s.quiz?.custom.find((q) => q.key === key) ?? key,
+      ),
     ])
     if (scope(next) !== scope(this.settings)) {
       this.planRevision++
@@ -346,7 +357,8 @@ export class Engine {
       throw Error('同时检测的账号数为 1 至 ' + MOST)
     if (!Number.isInteger(timeout) || timeout < 10 || timeout > 600) throw Error('超时范围为 10 至 600 秒')
     if (mode !== 'ability' && !this.detector) throw Error('请先下载指纹参考库')
-    const { tasks, spare } = plan(mode)
+    const batch = crypto.randomUUID()
+    const { tasks, spare } = plan(mode, this.settings.quiz ?? initialQuiz, auto)
     return targets.map((t) => {
       const entry = list.find((a) => a.id === t.account)
       if (entry && !entry.enabled && t.allowDisabled !== true)
@@ -361,6 +373,7 @@ export class Engine {
         spare: structuredClone(spare),
         report: {
           id: crypto.randomUUID(),
+          batch,
           account: entry.id,
           name: entry.name,
           provider: entry.provider,
